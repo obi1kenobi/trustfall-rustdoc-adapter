@@ -748,27 +748,26 @@ impl<'a> IndexedCrate<'a> {
         self.stability_policy.effective_assoc_const_default(item)
     }
 
-    /// Checks whether a trait referenced by this crate has no generic parameters.
-    /// Returns `false` for generic traits and for traits whose parameters are unknown.
-    pub(crate) fn is_known_nongeneric_trait(&self, id: &Id) -> bool {
+    /// Returns the declared number of generic parameters on an implemented trait.
+    /// If rustdoc omits the declaration, returns `Some(0)` for known nongeneric
+    /// standard-library traits and `None` when the count is unknown.
+    pub(crate) fn trait_generic_parameter_count(&self, id: &Id) -> Option<usize> {
         if let Some(item) = self.inner.index.get(id) {
             let rustdoc_types::ItemEnum::Trait(trait_) = &item.inner else {
                 unreachable!("the implemented trait must resolve to a trait declaration");
             };
-            return trait_.generics.params.is_empty();
+            return Some(trait_.generics.params.len());
         }
 
-        let Some(summary) = self.inner.paths.get(id) else {
-            return false;
-        };
+        let summary = self.inner.paths.get(id)?;
 
         // Manually inlined trait items have empty parameter lists even for `PartialEq`,
         // which declares `Rhs`. Use the `has_generic_parameters` field from the manual
         // trait metadata for these traits.
         if let Some(trait_) = ManualTraitItem::from_summary(summary) {
-            return !trait_.has_generic_parameters;
+            return (!trait_.has_generic_parameters).then_some(0);
         }
-        additional_nongeneric_trait(summary).is_some()
+        additional_nongeneric_trait(summary).map(|_| 0)
     }
 
     /// Return `true` if our analysis indicates the trait is sealed, and `false` otherwise.
@@ -1788,7 +1787,7 @@ mod tests {
             !rustdoc.index.contains_key(id),
             "expected rustdoc to omit the declaration of core::ops::Deref",
         );
-        assert!(indexed_crate.is_known_nongeneric_trait(id));
+        assert_eq!(indexed_crate.trait_generic_parameter_count(id), Some(0));
         assert!(
             !indexed_crate
                 .manually_inlined_builtin_traits

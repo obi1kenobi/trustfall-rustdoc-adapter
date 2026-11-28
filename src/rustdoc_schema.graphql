@@ -1165,13 +1165,18 @@ type Impl implements Item & GenericItem {
   and `false` for `impl Reader<u8>`. The bound in `impl<T: Copy> Reader<T>` also gives
   `false` because `Reader<&'static mut u8>` is legal and mutable references do not implement `Copy`.
 
+  Given `trait DecodeFrom<A> {}`, `impl<T> DecodeFrom<T> for Reader<T>`
+  returns `true` because each `Reader<T>` supplies its own `T` as the trait argument.
+  In `impl<T> DecodeFrom<&'static T> for Reader<T>`, the trait argument implies
+  `T: 'static`. The analysis leaves that requirement unevaluated and returns `null`.
+
+  A positive trait impl declared for `Reader<u8>` excludes `Reader<u16>` and gives `false`
+  even if rustdoc omits the trait declaration or a defaulted argument.
+
   Assumptions and limitations:
   - The analysis checks inherent impls and declared positive trait impls whose self types
     name structs, enums, or unions with definitions in rustdoc. Negative impls, inferred
     auto-trait impls, and applications of blanket impls return `null`.
-  - For a trait impl on a generic owner, this property returns `null` unless the trait
-    is known to have no generic parameters. When rustdoc omits the declaration, the
-    analysis can still determine this for certain standard-library traits.
   - Each impl the analysis checks is assumed to apply to at least one legal
     instantiation of its owner.
   - Unstable features, such as const bounds, negative bounds, generic const expressions,
@@ -1180,6 +1185,29 @@ type Impl implements Item & GenericItem {
   - The analysis is best-effort, with no stability guarantees across versions.
     Future versions may begin resolving more cases or may revise earlier conclusions
     if new edge cases are found.
+  - To compare bounds for a trait impl on a generic owner, the analysis uses
+    the trait declaration to check that rustdoc recorded every argument.
+    (Certain standard-library traits are known to take no arguments
+    even when rustdoc omits their declarations.) If the analysis cannot establish
+    that every argument is present, or an argument has an unsupported form,
+    this comparison returns `null`. The following forms are supported:
+    - A lifetime argument, even if the self type does not take it:
+      given `trait Format<'a, const N: usize> {}`,
+      `impl<'a, T> Format<'a, 4> for Reader<T>` uses `'a` only as a trait argument.
+    - A bare const parameter or a const expression independent of the impl's generic parameters:
+      `Format` can take the impl's own const parameter `N`, a literal such as `4`,
+      or an expression such as `{ 1 << 2 }`. Stable Rust enforces these forms,
+      so a recorded const argument still qualifies even if rustdoc renders it as `{ _ }`.
+    - A type parameter that the impl passes directly to both the trait and the self type,
+      such as `impl<U> DecodeFrom<U> for Reader<U>`. For `impl<T, U> DecodeFrom<U> for Reader<T>`,
+      this comparison returns `null` because the self type has no `U` argument.
+    - The impl's exact self type, either written as `Self` or explicitly spelled out:
+      on `Reader<T>`, `DecodeFrom<Self>` and `DecodeFrom<Reader<T>>` both use the self type.
+      `DecodeFrom<Reader<u8>>` falls outside this form because the type argument differs.
+    - A primitive type: `u8` in `DecodeFrom<u8>`, for example.
+    - A shared or mutable reference whose referent is a primitive type: `DecodeFrom<&'a mut u8>`
+      and `DecodeFrom<&str>` are supported because the primitive outlives any lifetime,
+      including a lifetime absent from the self type.
   """
   applies_to_all_owner_instantiations: Boolean
 
