@@ -1,5 +1,6 @@
 use rustdoc_types::{
-    GenericArg, GenericParamDef, GenericParamDefKind, Generics, Impl, ItemEnum, ItemKind, Type,
+    GenericArg, GenericParamDef, GenericParamDefKind, Generics, Impl, ItemEnum, ItemKind, Path,
+    Type,
 };
 
 use crate::{IndexedCrate, hashtables::HashMap};
@@ -16,9 +17,7 @@ pub(super) enum ImplCoverage {
 
 /// Checks whether an impl covers every instantiation permitted by its owner.
 /// The analysis handles inherent impls and declared positive trait impls whose
-/// self type names a struct, enum, or union. For a trait impl on a generic owner,
-/// it returns [`ImplCoverage::Unknown`] unless the trait is known to have no
-/// generic parameters.
+/// self type names a struct, enum, or union.
 ///
 /// The owner is the underlying type declaration for the impl's self type. For example,
 /// `impl Foo` and `impl Trait for Foo` both have owner `Foo`.
@@ -76,32 +75,108 @@ pub(super) fn impl_coverage(impl_: &Impl, crate_: &IndexedCrate<'_>) -> ImplCove
         // or the trait's declaration.
         return ImplCoverage::All;
     }
-    if let Some(trait_path) = &impl_.trait_
-        && !crate_.is_known_nongeneric_trait(&trait_path.id)
-    {
-        // A trait argument can impose a bound absent from the impl's explicit bounds.
-        // Rustdoc can omit defaulted arguments from the trait path, so we need the declaration
-        // or built-in trait metadata to know whether the trait has any parameters.
-        //
-        //     struct Label<'a>(&'a str);
-        //     trait Mark<A = &'static Self> {}
-        //     impl<'a> Mark for Label<'a> {}
-        //
-        // The self type and explicit impl bounds would give `All`, but the default
-        // `&'static Label<'a>` limits this impl to `Label<'static>`, excluding labels
-        // that borrow a local string.
-        //
-        // TODO: Account for bounds implied by trait arguments, including defaults.
-        return ImplCoverage::Unknown;
-    }
     let args = positional_generic_arguments(path)
         .expect("a struct, enum, or union self type can have only positional generic arguments");
 
+    // For `struct Reader<T>(T)`, `impl<U: Copy> Reader<U>` forwards `U`
+    // by passing it directly as the argument for `T`. We can therefore compare
+    // `U: Copy` with the bounds on `T`, and a trait argument of `U` denotes that same type.
+    //
+    // If every owner position receives a distinct forwarded parameter or an anonymous
+    // lifetime (`'_`), the helper returns `Some` with a map from each forwarded
+    // parameter to its owner position.
     let Some(impl_positions) = forwarded_parameters(args, owner_generics, &impl_.generics) else {
+        // Without that correspondence, we cannot compare the bounds by owner position.
+        // For example, in `impl<U: Copy> Reader<Vec<U>>`, `Copy` constrains the
+        // element type, while `Reader`'s type argument is the whole `Vec<U>`.
+        //
+        // However, in that example the self type alone rules out `Reader<u8>`, so
+        // the coverage answer there is "not all" regardless.
+        //
+        // If we cannot identify a legal instantiation that the self type rules out,
+        // coverage stays unknown.
         return coverage_from_self_type(args, owner_generics, &impl_.generics, crate_);
     };
 
+    if let Some(trait_path) = &impl_.trait_ {
+        let Some(trait_args) = positional_generic_arguments(trait_path) else {
+            // We only check positional arguments. For example, rustdoc can record
+            // two parenthesized inputs for a manual `FnOnce` impl on nightly.
+            // Both inputs belong to one tuple argument, so counting them separately would be wrong.
+            return ImplCoverage::Unknown;
+        };
+        // TODO: Account for bounds implied by trait arguments, including defaults.
+        if crate_.trait_generic_parameter_count(&trait_path.id) != Some(trait_args.len()) {
+            // Rustdoc can omit an argument equal to its default even when the impl spells it out.
+            // Use the trait declaration or built-in metadata to verify that all arguments
+            // are present. Otherwise an omitted argument may narrow the impl's coverage.
+            //
+            //     struct Label<'a>(&'a str);
+            //     trait Mark<A = &'static Self> {}
+            //     impl<'a> Mark for Label<'a> {}
+            //
+            // The self type and explicit impl bounds would give `All`, but the default
+            // `&'static Label<'a>` limits this impl to `Label<'static>`, excluding labels
+            // that borrow a local string.
+            return ImplCoverage::Unknown;
+        }
+
+        // When checking the trait's declared bounds and supertraits, Rust can use
+        // lifetime bounds implied by the trait arguments. Before comparing only the
+        // explicit impl bounds, check that the arguments are well formed for every
+        // legal owner instantiation that satisfies those bounds.
+        if !trait_args
+            .iter()
+            .all(|arg| trait_argument_is_known_well_formed(arg, path, &impl_positions))
+        {
+            // For at least one argument, we could not establish that the explicit
+            // bounds suffice. For example, `impl<T> DecodeFrom<&'static T> for Reader<T>`
+            // requires `T: 'static` even without a `where` clause. Comparing only
+            // the explicit bounds would report `All`, even though `Reader<T>`
+            // permits a `T` that holds a short-lived reference.
+            return ImplCoverage::Unknown;
+        }
+    }
+
     bounds::coverage_from_bounds(owner_generics, &impl_.generics, &impl_positions, crate_)
+}
+
+/// Returns `true` if the argument is well formed for every legal owner instantiation
+/// that satisfies the impl's explicit bounds. Returns `false` both when that is positively known
+/// to not be the case, as well as when a conclusive answer is not available, such as
+/// when the check uses an unsupported argument form.
+fn trait_argument_is_known_well_formed(
+    arg: &GenericArg,
+    self_path: &Path,
+    impl_positions: &HashMap<&str, usize>,
+) -> bool {
+    match arg {
+        // Passing a lifetime as a trait argument does not require a type to outlive it,
+        // even when the lifetime is absent from the self type.
+        GenericArg::Lifetime(_) => true,
+        // An impl can pass a bare const parameter for any of its legal values.
+        // On stable Rust, other const expressions cannot depend on impl parameters,
+        // so we do not need to evaluate them to check coverage.
+        GenericArg::Const(_) => true,
+        // A mapped type parameter takes the type at its owner position.
+        // If the parameter is absent from the self type, leave coverage unknown
+        // because the bounds comparison works by owner position.
+        GenericArg::Type(Type::Generic(name)) => impl_positions.contains_key(name.as_str()),
+        GenericArg::Type(Type::Primitive(_)) => true,
+        GenericArg::Type(Type::BorrowedRef { type_, .. }) => {
+            // A primitive type satisfies the reference's outlives requirement for any lifetime.
+            // For `&'a T`, Rust requires `T: 'a` even when the self type forwards both parameters.
+            matches!(type_.as_ref(), Type::Primitive(_))
+        }
+        GenericArg::Type(Type::ResolvedPath(path)) => {
+            // Rustdoc expands `Self` to the impl's self type, possibly with different spelling.
+            // Matching the recorded declaration ID and arguments ensures the argument
+            // is well formed whenever the self type is. An ID alone would also match
+            // `Reader<&'static T>` against `Reader<T>` and miss the `T: 'static` requirement.
+            path.id == self_path.id && path.args == self_path.args
+        }
+        _ => false,
+    }
 }
 
 /// Checks whether the impl's self type rules out any legal instantiation of its owner.
