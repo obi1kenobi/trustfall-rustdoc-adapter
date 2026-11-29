@@ -324,6 +324,14 @@ impl<T> core::ops::Deref for Slot<T> {
     }
 }
 
+impl DecodeWithDefault for Slot<u8> {}
+
+impl core::fmt::LowerExp for Slot<u8> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::LowerExp::fmt(&self.0, f)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct View<'a, 'b>(pub &'a u8, pub &'b u8);
 
@@ -522,3 +530,58 @@ impl<T: Bound<{ 0 + TWO }>> ConstBound<T> {
 pub type ByteAlias = u8;
 pub trait ReadByte {}
 impl ReadByte for ByteAlias {}
+
+pub trait DecodeFrom<Source, Context: Copy = &'static Source> {}
+
+impl<T> DecodeFrom<T, u8> for Reader<T> {}
+impl<T: Copy> DecodeFrom<T, T> for CopyReader<T> {}
+impl<T: Copy> DecodeFrom<T, T> for MaybeSized<T> {}
+
+// The omitted second argument is `&'static T`, so a `Slot` holding a short-lived
+// reference is legal but cannot use this impl.
+impl<T> DecodeFrom<T> for Slot<T> {}
+
+pub trait CompareWith<Other> {}
+
+// The qualified self type and rustdoc's expansion of `Self` use different
+// path spellings for the same `Reader<T>`.
+impl<T> CompareWith<Self> for crate::Reader<T> {}
+
+// The argument names the same declaration as the self type, but `&'static T`
+// restricts this impl to `Slot<T>` where `T: 'static`.
+impl<T> CompareWith<Slot<&'static T>> for Slot<T> {}
+
+// Both paths take `T`. The `T: 'static` bound on `LocalKey` excludes
+// a legal `CopyReader` holding a short-lived shared reference.
+impl<T: Copy> CompareWith<std::thread::LocalKey<T>> for CopyReader<T> {}
+
+impl<T: ?Sized> CompareWith<&'static T> for MaybeSized<T> {}
+impl CompareWith<&'static str> for Pair<u8, u16> {}
+
+pub trait BorrowFrom<Source> {}
+
+impl<T> BorrowFrom<&'static str> for Reader<T> {}
+impl<'a, 'b> BorrowFrom<&'a mut u8> for View<'a, 'b> {}
+impl<'a, T> BorrowFrom<&'a str> for Slot<T> {}
+impl<T: ?Sized> BorrowFrom<&str> for MaybeSized<T> {}
+impl<T> BorrowFrom<&'static T> for Pair<u8, T> {}
+
+pub trait TextFormat<'a, Unit, const WIDTH: usize, const QUOTED: bool, const SEP: char> {}
+
+impl<'b, T, U, const N: usize> TextFormat<'b, U, N, true, ','> for Buffer<'b, T, N, U> {}
+impl<T> TextFormat<'static, u8, 4, false, '\t'> for Reader<T> {}
+impl<'a, T> TextFormat<'a, T, 4, false, ','> for Slot<T> {}
+impl<const N: usize> TextFormat<'static, u8, N, true, ','> for View<'_, '_> {}
+impl<T: Copy> TextFormat<'_, T, 4, false, ','> for CopyReader<T> {}
+
+impl<T: Copy> TextFormat<'static, T, { ONE + TWO }, false, ','> for MaybeSized<T> {}
+impl<'a: 'static, A: 'a, B> TextFormat<'a, A, 4, false, ','> for Pair<A, B> {}
+
+pub trait DecodeFixed<Source: ?Sized> {}
+pub struct Header;
+
+impl<T> DecodeFixed<()> for Reader<T> {}
+impl<T> DecodeFixed<[u8]> for Reader<T> {}
+impl<T> DecodeFixed<&[u8]> for Reader<T> {}
+impl<T> DecodeFixed<Header> for Reader<T> {}
+impl<T> DecodeFixed<String> for Reader<T> {}
