@@ -7750,6 +7750,7 @@ fn owner_coverage_for_positive_trait_impls() {
     // but omits its declaration. If rustdoc starts including the declaration, `Some(true)`
     // is correct because this impl applies to every `View`. To keep testing the `None` case,
     // choose another trait with an omitted declaration and no built-in adapter metadata.
+    // Use the same trait for `Slot<u8>` to keep testing `Some(false)` without the declaration.
     let lower_exp = rows
         .iter()
         .find(|row| row.coverage.owner == "View" && row.coverage.trait_name == "LowerExp")
@@ -7812,7 +7813,7 @@ fn owner_coverage_for_positive_trait_impls() {
             owner: "Reader".into(),
             trait_name: "DecodeWithDefault".into(),
             // The default `&'static Reader<T>` excludes readers that borrow local data.
-            // The analysis leaves coverage unknown because it does not evaluate generic trait arguments.
+            // The analysis leaves coverage unknown because it does not expand this default.
             applies_to_all_owner_instantiations: None,
         },
         Output {
@@ -7868,12 +7869,277 @@ fn owner_coverage_for_positive_trait_impls() {
             trait_name: "Deref".into(),
             applies_to_all_owner_instantiations: Some(true),
         },
+        // Both trait impls target `Slot<u8>`, which excludes the legal instantiation
+        // `Slot<u16>` without resolving the default or the missing declaration.
+        Output {
+            owner: "Slot".into(),
+            trait_name: "DecodeWithDefault".into(),
+            applies_to_all_owner_instantiations: Some(false),
+        },
+        Output {
+            owner: "Slot".into(),
+            trait_name: "LowerExp".into(),
+            applies_to_all_owner_instantiations: Some(false),
+        },
         Output {
             owner: "MaybeSized".into(),
             trait_name: "Decode".into(),
             // `MaybeSized<&'static mut u8>` is legal, but its argument fails the
             // `Decode` impl's `T: Copy` bound.
             applies_to_all_owner_instantiations: Some(false),
+        },
+    ];
+    expected.sort_unstable();
+    similar_asserts::assert_eq!(expected, results);
+}
+
+/// Checks which generic trait arguments let the adapter establish whether an impl
+/// applies to every legal instantiation of its owner.
+#[test]
+fn owner_coverage_with_generic_trait_arguments() {
+    get_test_data!(data, impl_owner_instantiations);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on ImplOwner {
+                owner: name @output
+                impl {
+                    applies_to_all_owner_instantiations @output
+                    implemented_trait {
+                        trait_name: bare_name @filter(op: "one_of", value: ["$traits"]) @output
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+    struct Output {
+        owner: String,
+        trait_name: String,
+        applies_to_all_owner_instantiations: Option<bool>,
+    }
+    let variables: BTreeMap<&str, FieldValue> = btreemap! {
+        "traits" => vec!["BorrowFrom", "CompareWith", "DecodeFrom", "TextFormat"].into(),
+    };
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to run query")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+
+    let mut expected = vec![
+        Output {
+            owner: "Reader".into(),
+            trait_name: "DecodeFrom".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "CopyReader".into(),
+            trait_name: "DecodeFrom".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "MaybeSized".into(),
+            trait_name: "DecodeFrom".into(),
+            applies_to_all_owner_instantiations: Some(false),
+        },
+        Output {
+            owner: "Slot".into(),
+            trait_name: "DecodeFrom".into(),
+            // The analysis does not expand the omitted second argument `&'static T`
+            // to see that it requires `T: 'static`.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            owner: "Reader".into(),
+            trait_name: "CompareWith".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Slot".into(),
+            trait_name: "CompareWith".into(),
+            // The trait argument `Slot<&'static T>` and the self type `Slot<T>` have different arguments,
+            // so the analysis stops before checking the `T: 'static` requirement.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            owner: "CopyReader".into(),
+            trait_name: "CompareWith".into(),
+            // The trait argument `LocalKey<T>` and the self type `CopyReader<T>`
+            // name different declarations, so the analysis stops before checking
+            // `LocalKey`'s `T: 'static` bound.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            owner: "MaybeSized".into(),
+            trait_name: "CompareWith".into(),
+            // With a type parameter as the referent of `&'static T`, the analysis leaves
+            // the reference's `T: 'static` requirement unevaluated.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            owner: "Pair".into(),
+            trait_name: "CompareWith".into(),
+            applies_to_all_owner_instantiations: Some(false),
+        },
+        Output {
+            owner: "Reader".into(),
+            trait_name: "BorrowFrom".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "View".into(),
+            trait_name: "BorrowFrom".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Slot".into(),
+            trait_name: "BorrowFrom".into(),
+            // `str` outlives `'a` even though `'a` appears only in the trait argument.
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "MaybeSized".into(),
+            trait_name: "BorrowFrom".into(),
+            // `str` outlives the elided lifetime.
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Pair".into(),
+            trait_name: "BorrowFrom".into(),
+            // The analysis leaves the reference's `T: 'static` requirement unevaluated.
+            // The fixed first argument still excludes `Pair<u16, u8>`.
+            applies_to_all_owner_instantiations: Some(false),
+        },
+        Output {
+            owner: "Buffer".into(),
+            trait_name: "TextFormat".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Reader".into(),
+            trait_name: "TextFormat".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Slot".into(),
+            trait_name: "TextFormat".into(),
+            // The bare lifetime `'a` imposes no outlives requirement on `T`.
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "View".into(),
+            trait_name: "TextFormat".into(),
+            // The impl accepts any width `N` for each `View`.
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "CopyReader".into(),
+            trait_name: "TextFormat".into(),
+            // The anonymous lifetime imposes no outlives requirement on `T`.
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "MaybeSized".into(),
+            trait_name: "TextFormat".into(),
+            // The computed width is independent of `T`, but `T: Copy` excludes
+            // `MaybeSized<&mut u8>`.
+            applies_to_all_owner_instantiations: Some(false),
+        },
+        Output {
+            owner: "Pair".into(),
+            trait_name: "TextFormat".into(),
+            // Together, `'a: 'static` and `A: 'a` require `A: 'static`.
+            // The bounds analysis cannot represent these predicates because `'a`
+            // has no position in the owner's generic arguments.
+            applies_to_all_owner_instantiations: None,
+        },
+    ];
+    expected.sort_unstable();
+    similar_asserts::assert_eq!(expected, results);
+}
+
+/// Each of these impls applies to every `Reader<T>` because its trait argument
+/// is independent of `T`. The analysis currently returns `None` for these forms.
+#[test]
+fn owner_coverage_with_fixed_trait_types() {
+    get_test_data!(data, impl_owner_instantiations);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on ImplOwner {
+                name @filter(op: "=", value: ["$owner"])
+                impl {
+                    applies_to_all_owner_instantiations @output
+                    implemented_trait {
+                        bare_name @filter(op: "=", value: ["$trait"])
+                        instantiated_name @output
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+    struct Output {
+        instantiated_name: String,
+        applies_to_all_owner_instantiations: Option<bool>,
+    }
+
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "owner" => "Reader", "trait" => "DecodeFixed" },
+    )
+    .expect("failed to run query")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+
+    let mut expected = vec![
+        Output {
+            instantiated_name: "DecodeFixed<()>".into(),
+            // TODO: Recognize `()`. The analysis does not handle tuples yet,
+            // and the empty tuple has no element types that can constrain `Reader<T>`.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            instantiated_name: "DecodeFixed<[u8]>".into(),
+            // TODO: Recognize slices of primitives. The analysis does not handle slices yet,
+            // and the element type in `[u8]` imposes no requirement on `T`.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            instantiated_name: "DecodeFixed<&[u8]>".into(),
+            // TODO: Recognize references to slices of primitives. The current check
+            // handles primitive referents, and `[u8]` also outlives any lifetime.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            instantiated_name: "DecodeFixed<Header>".into(),
+            // TODO: Use the local declaration to show that `Header` is nongeneric.
+            // The current path check recognizes only the self type.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            instantiated_name: "DecodeFixed<String>".into(),
+            // TODO: Recognize nongeneric external types such as `String`.
+            // Rustdoc records the path here without its declaration, and the current
+            // path check accepts only the self type.
+            applies_to_all_owner_instantiations: None,
         },
     ];
     expected.sort_unstable();
