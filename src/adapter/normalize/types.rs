@@ -521,7 +521,7 @@ fn format_generic_args<'a>(
                 format_type_inner(
                     context,
                     return_type,
-                    wrap_output_before_bounds,
+                    wrap_output_before_bounds || needs_parens_before_bounds(return_type),
                     parameter_impl_trait_cursor,
                     output,
                 );
@@ -800,7 +800,7 @@ fn format_function_signature<'a>(
         format_type_inner(
             context,
             return_type,
-            wrap_output_before_bounds,
+            wrap_output_before_bounds || needs_parens_before_bounds(return_type),
             parameter_impl_trait_cursor,
             output,
         );
