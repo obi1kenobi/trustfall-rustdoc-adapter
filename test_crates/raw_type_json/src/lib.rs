@@ -67,6 +67,16 @@ pub fn dyn_ambiguity<'a>(
 ) {
 }
 
+#[allow(
+    unused_parens,
+    reason = "false positive, the parentheses are required: https://github.com/rust-lang/rust/issues/164615"
+)]
+pub fn callback_results(
+    pointer: fn() -> (dyn Send + Sync),
+    callable: Box<dyn Fn() -> (dyn Send + Sync)>,
+) {
+}
+
 pub fn my_generic_function<'a, T, U: GAT<T>>(
     a: &'a &'static mut *const T,
     b: &(dyn Iterator<Item = T> + Unpin + Send),
@@ -89,6 +99,14 @@ pub fn my_generic_function<'a, T, U: GAT<T>>(
 
 pub fn awesome_function<'a, const N: usize>(a: &'a Constant<N>, b: &impl Clone) -> impl Send {
     unimplemented!()
+}
+
+pub fn reborrow<'long, 'short, T>(value: &'long T) -> impl Copy + use<'short, T>
+where
+    'long: 'short,
+{
+    let value: &'short T = value;
+    value
 }
 
 pub trait MyTrait {
