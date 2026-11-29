@@ -9913,6 +9913,46 @@ fn function_signatures() {
 }
 
 #[test]
+fn function_signature_preserves_one_element_tuple() {
+    get_test_data!(data, function_params_and_return_value);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @filter(op: "=", value: ["$func"])
+                signature @output
+            }
+        }
+    }
+}
+"#;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Output {
+        signature: String,
+    }
+
+    let results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "func" => "unit_and_single_tuple" },
+    )
+    .expect("failed to run query")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+
+    similar_asserts::assert_eq!(
+        vec![Output {
+            signature: "fn unit_and_single_tuple(unit: (), single: (impl Clone,))".into(),
+        }],
+        results
+    );
+}
+
+#[test]
 fn method_signature() {
     get_test_data!(data, raw_type_json);
     let adapter = RustdocAdapter::new(&data, None);

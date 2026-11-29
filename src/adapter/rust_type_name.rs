@@ -270,6 +270,9 @@ fn fmt_type(this: &Type, f: &mut Formatter<'_>) -> Result {
         rustdoc_types::Type::Tuple(tys) => {
             write!(f, "(")?;
             intersperse_with(f, ", ", tys, |x| Type(x, false))?;
+            if tys.len() == 1 {
+                write!(f, ",")?;
+            }
             write!(f, ")")
         }
         rustdoc_types::Type::Slice(ty) => write!(f, "[{}]", Type(ty, false)),
