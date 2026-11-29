@@ -8060,8 +8060,8 @@ fn owner_coverage_with_generic_trait_arguments() {
     similar_asserts::assert_eq!(expected, results);
 }
 
-/// Each of these impls applies to every `Reader<T>` because its trait argument
-/// is independent of `T`. The analysis currently returns `None` for these forms.
+/// Checks owner coverage for fixed trait type arguments and forms
+/// that can constrain an owner parameter.
 #[test]
 fn owner_coverage_with_fixed_trait_types() {
     get_test_data!(data, impl_owner_instantiations);
@@ -8071,7 +8071,7 @@ fn owner_coverage_with_fixed_trait_types() {
     Crate {
         item {
             ... on ImplOwner {
-                name @filter(op: "=", value: ["$owner"])
+                owner: name @filter(op: "one_of", value: ["$owners"]) @output
                 impl {
                     applies_to_all_owner_instantiations @output
                     implemented_trait {
@@ -8086,15 +8086,20 @@ fn owner_coverage_with_fixed_trait_types() {
 "#;
     #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
     struct Output {
+        owner: String,
         instantiated_name: String,
         applies_to_all_owner_instantiations: Option<bool>,
     }
 
+    let variables: BTreeMap<&str, FieldValue> = btreemap! {
+        "owners" => vec!["Reader", "Slot", "View"].into(),
+        "trait" => "DecodeFixed".into(),
+    };
     let mut results: Vec<Output> = trustfall::execute_query(
         RustdocAdapter::schema(),
         Arc::new(&adapter),
         query,
-        btreemap! { "owner" => "Reader", "trait" => "DecodeFixed" },
+        variables,
     )
     .expect("failed to run query")
     .map(|row| row.try_into_struct().expect("shape mismatch"))
@@ -8103,34 +8108,80 @@ fn owner_coverage_with_fixed_trait_types() {
 
     let mut expected = vec![
         Output {
+            owner: "Reader".into(),
             instantiated_name: "DecodeFixed<()>".into(),
-            // TODO: Recognize `()`. The analysis does not handle tuples yet,
-            // and the empty tuple has no element types that can constrain `Reader<T>`.
-            applies_to_all_owner_instantiations: None,
+            applies_to_all_owner_instantiations: Some(true),
         },
         Output {
+            owner: "Reader".into(),
             instantiated_name: "DecodeFixed<[u8]>".into(),
-            // TODO: Recognize slices of primitives. The analysis does not handle slices yet,
-            // and the element type in `[u8]` imposes no requirement on `T`.
-            applies_to_all_owner_instantiations: None,
+            applies_to_all_owner_instantiations: Some(true),
         },
         Output {
+            owner: "Reader".into(),
             instantiated_name: "DecodeFixed<&[u8]>".into(),
-            // TODO: Recognize references to slices of primitives. The current check
-            // handles primitive referents, and `[u8]` also outlives any lifetime.
-            applies_to_all_owner_instantiations: None,
+            applies_to_all_owner_instantiations: Some(true),
         },
         Output {
+            owner: "Reader".into(),
             instantiated_name: "DecodeFixed<Header>".into(),
-            // TODO: Use the local declaration to show that `Header` is nongeneric.
-            // The current path check recognizes only the self type.
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Reader".into(),
+            instantiated_name: "DecodeFixed<Plain>".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Reader".into(),
+            instantiated_name: "DecodeFixed<Word>".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Reader".into(),
+            instantiated_name: "DecodeFixed<String>".into(),
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Reader".into(),
+            instantiated_name: "DecodeFixed<Token>".into(),
+            // The default `()` satisfies `A: 'static` independently of `T`.
+            applies_to_all_owner_instantiations: Some(true),
+        },
+        Output {
+            owner: "Slot".into(),
+            instantiated_name: "DecodeFixed<(&'static T, u8)>".into(),
+            // The analysis leaves nonempty tuples unresolved. Forming the
+            // element type `&'static T` requires `T: 'static`.
             applies_to_all_owner_instantiations: None,
         },
         Output {
-            instantiated_name: "DecodeFixed<String>".into(),
-            // TODO: Recognize nongeneric external types such as `String`.
-            // Rustdoc records the path here without its declaration, and the current
-            // path check accepts only the self type.
+            owner: "Slot".into(),
+            instantiated_name: "DecodeFixed<[&'static T]>".into(),
+            // The analysis only recognizes slices of primitives. Forming the
+            // element type `&'static T` requires `T: 'static`.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            owner: "Slot".into(),
+            instantiated_name: "DecodeFixed<&'static [T]>".into(),
+            // The analysis only recognizes slice referents with primitive elements.
+            // For `&'static [T]`, the element type must satisfy `T: 'static`.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            owner: "Slot".into(),
+            instantiated_name: "DecodeFixed<Token<T>>".into(),
+            // The recorded argument puts `Token<T>` outside the fixed-type check.
+            // Substituting `T` into `Token`'s `A: 'static` bound requires `T: 'static`.
+            applies_to_all_owner_instantiations: None,
+        },
+        Output {
+            owner: "View".into(),
+            instantiated_name: "DecodeFixed<Reborrow<'a, 'b>>".into(),
+            // The recorded lifetime arguments rule out the empty-list case.
+            // `Reborrow<'a, 'b>` requires `'a: 'b`, but `View<'a, 'b>`
+            // permits `'a` to be shorter than `'b`.
             applies_to_all_owner_instantiations: None,
         },
     ];

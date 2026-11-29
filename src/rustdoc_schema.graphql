@@ -1204,10 +1204,14 @@ type Impl implements Item & GenericItem {
     - The impl's exact self type, either written as `Self` or explicitly spelled out:
       on `Reader<T>`, `DecodeFrom<Self>` and `DecodeFrom<Reader<T>>` both use the self type.
       `DecodeFrom<Reader<u8>>` falls outside this form because the type argument differs.
-    - A primitive type: `u8` in `DecodeFrom<u8>`, for example.
-    - A shared or mutable reference whose referent is a primitive type: `DecodeFrom<&'a mut u8>`
-      and `DecodeFrom<&str>` are supported because the primitive outlives any lifetime,
-      including a lifetime absent from the self type.
+    - A primitive type (`bool`, a numeric type, `char`, `str`, or `!`), a slice of
+      such a type, or a shared or mutable reference to either. For example, `&str`
+      and `&'a mut [u8]` qualify because their referents outlive any lifetime,
+      even one absent from the self type.
+    - The unit type `()` as the entire trait argument.
+    - A struct, enum, or union whose recorded path has no generic arguments.
+      This includes `String` and a type that uses all its defaults, such as
+      `Token` given `struct Token<A: 'static = ()>(A);`.
   """
   applies_to_all_owner_instantiations: Boolean
 
