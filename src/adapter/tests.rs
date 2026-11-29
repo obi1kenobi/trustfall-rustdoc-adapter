@@ -9876,7 +9876,7 @@ fn function_signatures() {
     Crate {
         item {
             ... on Function {
-                name @output @filter(op: "=", value: ["$func"])
+                name @output @filter(op: "one_of", value: ["$functions"])
                 signature @output
             }
         }
@@ -9884,7 +9884,7 @@ fn function_signatures() {
 }
     "#;
 
-    let variables: BTreeMap<&str, &str> = BTreeMap::from_iter([("func", "awesome_function")]);
+    let variables = btreemap! { "functions" => vec!["awesome_function", "reborrow"] };
 
     let schema =
         Schema::parse(include_str!("../rustdoc_schema.graphql")).expect("schema failed to parse");
@@ -9906,6 +9906,10 @@ fn function_signatures() {
         Output {
             name: "awesome_function".into(),
             signature: "fn awesome_function<'a, const N: usize>(a: &'a Constant<N>, b: &impl Clone) -> impl Send".into()
+        },
+        Output {
+            name: "reborrow".into(),
+            signature: "fn reborrow<'long, 'short, T>(value: &'long T) -> impl Copy + use<'short, T> where 'long: 'short".into(),
         },
     ];
     expected_results.sort_unstable();
@@ -9947,6 +9951,56 @@ fn function_signature_preserves_one_element_tuple() {
     similar_asserts::assert_eq!(
         vec![Output {
             signature: "fn unit_and_single_tuple(unit: (), single: (impl Clone,))".into(),
+        }],
+        results
+    );
+}
+
+#[test]
+fn callback_signatures_preserve_bounds_on_the_return_type() {
+    get_test_data!(data, raw_type_json);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @filter(op: "=", value: ["$func"])
+                signature @output
+                parameter @fold {
+                    normalized_type_signature {
+                        signature @output(name: "parameter_signatures")
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Output {
+        signature: String,
+        parameter_signatures: Vec<String>,
+    }
+
+    let results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "func" => "callback_results" },
+    )
+    .expect("failed to run query")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+
+    similar_asserts::assert_eq!(
+        vec![Output {
+            signature: "fn callback_results(pointer: fn() -> (dyn Send + Sync), callable: Box<dyn Fn() -> (dyn Send + Sync)>)".into(),
+            parameter_signatures: vec![
+                "fn() -> (dyn ::core::marker::Send + ::core::marker::Sync)".into(),
+                "::alloc::boxed::Box<dyn ::core::ops::function::Fn() -> (dyn ::core::marker::Send + ::core::marker::Sync)>".into(),
+            ],
         }],
         results
     );
@@ -16315,7 +16369,7 @@ fn method_normalized_type_signatures_include_parent_generics() {
             param_name: "self".into(),
             param_signature: "&Self".into(),
             return_signature:
-                "impl ::core::ops::function::Fn() -> dyn ::core::marker::Send + ::core::marker::Sync"
+                "impl ::core::ops::function::Fn() -> (dyn ::core::marker::Send + ::core::marker::Sync)"
                     .into(),
         },
         Output {

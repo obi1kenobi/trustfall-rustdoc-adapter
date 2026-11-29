@@ -197,8 +197,8 @@ fn fmt_poly_trait(this: &PolyTrait, f: &mut Formatter<'_>) -> Result {
 
 display_wrapper!(PolyTrait, fmt_poly_trait, bool);
 
-/// When writing a reference or raw pointer to `dyn Trait` or `impl Trait`,
-/// enclose the pointee in parentheses if it has more than one bound.
+/// When writing a reference, a raw pointer, or a callback return type,
+/// enclose `dyn Trait` or `impl Trait` in parentheses if it has multiple bounds.
 pub(super) fn needs_parens_before_bounds(type_: &rustdoc_types::Type) -> bool {
     match type_ {
         rustdoc_types::Type::DynTrait(dyn_trait) => {
@@ -353,9 +353,8 @@ fn fmt_type(this: &Type, f: &mut Formatter<'_>) -> Result {
     }
 }
 
-// The `bool` parameter represents whether this type comes before `+` bounds.
-// In cases where the type ends in a `dyn Trait` or `impl Trait`, it will need to
-// be wrapped in parentheses.
+// The flag requests parentheses if the type is, or ends in, a `dyn Trait`
+// or `impl Trait`.
 display_wrapper!(Type, fmt_type, bool);
 
 fn fmt_generic_bound(this: &GenericBound, f: &mut Formatter<'_>) -> Result {
@@ -385,13 +384,10 @@ fn fmt_generic_bound(this: &GenericBound, f: &mut Formatter<'_>) -> Result {
         }
         rustdoc_types::GenericBound::Outlives(lt) => write!(f, "{lt}"),
         rustdoc_types::GenericBound::Use(vec) => {
-            // TODO: this portion needs tests
             write!(f, "use<")?;
             intersperse(f, ", ", vec, |arg, f| match arg {
-                rustdoc_types::PreciseCapturingArg::Lifetime(lifetime) => {
-                    write!(f, "'{lifetime}")
-                }
-                rustdoc_types::PreciseCapturingArg::Param(p) => write!(f, "{p}"),
+                rustdoc_types::PreciseCapturingArg::Lifetime(name)
+                | rustdoc_types::PreciseCapturingArg::Param(name) => f.write_str(name),
             })?;
             write!(f, ">")
         }
@@ -399,7 +395,7 @@ fn fmt_generic_bound(this: &GenericBound, f: &mut Formatter<'_>) -> Result {
 }
 
 // The `bool` parameter indicates whether the bound is preceded or followed by a
-// ` + ` bound.  In this case, for [`rustdoc_types::GenericBound::Parenthesized`],
+// ` + ` bound.  In this case, for [`rustdoc_types::GenericArgs::Parenthesized`],
 // the `-> output` may need to be wrapped in parentheses if could contain `+` bounds
 // (e.g., for `dyn` or `impl Trait`) to avoid ambiguity.
 display_wrapper!(GenericBound, fmt_generic_bound, bool);
@@ -474,7 +470,11 @@ fn fmt_generic_args(this: &GenericArgs, f: &mut Formatter<'_>) -> Result {
             intersperse_with(f, ", ", inputs, |ty| Type(ty, false))?;
             write!(f, ")")?;
             if let Some(output) = output {
-                write!(f, " -> {}", Type(output, this.1))?;
+                write!(
+                    f,
+                    " -> {}",
+                    Type(output, this.1 || needs_parens_before_bounds(output))
+                )?;
             }
         }
         rustdoc_types::GenericArgs::ReturnTypeNotation => {
@@ -596,10 +596,13 @@ fn fmt_function_signature(this: &FunctionSignature, f: &mut Formatter<'_>) -> Re
     write!(f, ")")?;
 
     if let Some(output) = &this.0.output {
-        // If `this` follows + bounds, so does the output, so the output
-        // will need to be wrapped in parentheses if `this.1` is true and it
-        // is a `dyn/impl Trait`.
-        write!(f, " -> {}", Type(output, this.1))?;
+        // Parentheses keep a surrounding `+` bound separate from the return type.
+        // A function pointer also needs parentheses around a returned trait object
+        // with multiple bounds.
+        let wrap = this.1
+            || (matches!(this.2, FunctionSignatureContext::FunctionPointer)
+                && needs_parens_before_bounds(output));
+        write!(f, " -> {}", Type(output, wrap))?;
     }
 
     Ok(())
@@ -628,7 +631,7 @@ fn fmt_where_predicate(this: &WherePredicate, f: &mut Formatter<'_>) -> Result {
             intersperse_with(f, " + ", bounds, |b| GenericBound(b, bounds.len() > 1))
         }
         rustdoc_types::WherePredicate::LifetimePredicate { lifetime, outlives } => {
-            write!(f, "'{lifetime}: ")?;
+            write!(f, "{lifetime}: ")?;
 
             intersperse(f, " + ", outlives, |s, f| f.write_str(s))
         }
