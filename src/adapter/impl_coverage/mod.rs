@@ -127,7 +127,7 @@ pub(super) fn impl_coverage(impl_: &Impl, crate_: &IndexedCrate<'_>) -> ImplCove
         // legal owner instantiation that satisfies those bounds.
         if !trait_args
             .iter()
-            .all(|arg| trait_argument_is_known_well_formed(arg, path, &impl_positions))
+            .all(|arg| trait_argument_is_known_well_formed(arg, path, &impl_positions, crate_))
         {
             // For at least one argument, we could not establish that the explicit
             // bounds suffice. For example, `impl<T> DecodeFrom<&'static T> for Reader<T>`
@@ -149,6 +149,7 @@ fn trait_argument_is_known_well_formed(
     arg: &GenericArg,
     self_path: &Path,
     impl_positions: &HashMap<&str, usize>,
+    crate_: &IndexedCrate<'_>,
 ) -> bool {
     match arg {
         // Passing a lifetime as a trait argument does not require a type to outlive it,
@@ -163,17 +164,36 @@ fn trait_argument_is_known_well_formed(
         // because the bounds comparison works by owner position.
         GenericArg::Type(Type::Generic(name)) => impl_positions.contains_key(name.as_str()),
         GenericArg::Type(Type::Primitive(_)) => true,
+        GenericArg::Type(Type::Tuple(elements)) => elements.is_empty(),
+        GenericArg::Type(Type::Slice(element)) => matches!(element.as_ref(), Type::Primitive(_)),
         GenericArg::Type(Type::BorrowedRef { type_, .. }) => {
-            // A primitive type satisfies the reference's outlives requirement for any lifetime.
+            // Primitives and slices of primitives outlive any lifetime, so a
+            // reference to either adds no outlives requirement on an impl parameter.
             // For `&'a T`, Rust requires `T: 'a` even when the self type forwards both parameters.
-            matches!(type_.as_ref(), Type::Primitive(_))
+            match type_.as_ref() {
+                Type::Primitive(_) => true,
+                Type::Slice(element) => matches!(element.as_ref(), Type::Primitive(_)),
+                _ => false,
+            }
         }
         GenericArg::Type(Type::ResolvedPath(path)) => {
             // Rustdoc expands `Self` to the impl's self type, possibly with different spelling.
             // Matching the recorded declaration ID and arguments ensures the argument
             // is well formed whenever the self type is. An ID alone would also match
             // `Reader<&'static T>` against `Reader<T>` and miss the `T: 'static` requirement.
-            path.id == self_path.id && path.args == self_path.args
+            if path.id == self_path.id && path.args == self_path.args {
+                return true;
+            }
+
+            // A struct, enum, or union with no recorded arguments cannot depend on
+            // the impl's parameters. Rustdoc records lifetime arguments,
+            // which have no defaults. Omitted type and const arguments use defaults
+            // from the type's declaration, where the impl's parameters are out of scope.
+            matches!(positional_generic_arguments(path), Some([]))
+                && matches!(
+                    crate_.inner.paths.get(&path.id).map(|item| item.kind),
+                    Some(ItemKind::Struct | ItemKind::Enum | ItemKind::Union)
+                )
         }
         _ => false,
     }

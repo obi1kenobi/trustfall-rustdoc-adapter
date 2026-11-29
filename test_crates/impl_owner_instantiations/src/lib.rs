@@ -579,9 +579,23 @@ impl<'a: 'static, A: 'a, B> TextFormat<'a, A, 4, false, ','> for Pair<A, B> {}
 
 pub trait DecodeFixed<Source: ?Sized> {}
 pub struct Header;
+pub union Word {
+    pub bits: u32,
+    pub bytes: [u8; 4],
+}
+pub struct Token<A: 'static = ()>(pub A);
 
 impl<T> DecodeFixed<()> for Reader<T> {}
 impl<T> DecodeFixed<[u8]> for Reader<T> {}
 impl<T> DecodeFixed<&[u8]> for Reader<T> {}
 impl<T> DecodeFixed<Header> for Reader<T> {}
+impl<T> DecodeFixed<Plain> for Reader<T> {}
+impl<T> DecodeFixed<Word> for Reader<T> {}
 impl<T> DecodeFixed<String> for Reader<T> {}
+impl<T> DecodeFixed<Token> for Reader<T> {}
+
+impl<T> DecodeFixed<(&'static T, u8)> for Slot<T> {}
+impl<T> DecodeFixed<[&'static T]> for Slot<T> {}
+impl<T> DecodeFixed<&'static [T]> for Slot<T> {}
+impl<T> DecodeFixed<Token<T>> for Slot<T> {}
+impl<'a, 'b> DecodeFixed<Reborrow<'a, 'b>> for View<'a, 'b> {}
