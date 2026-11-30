@@ -456,7 +456,7 @@ impl<'a> Adapter<'a> for &'a RustdocAdapter<'a> {
 /// Returns `None` for associated item constraints, parenthesized arguments, or
 /// return type notation. Treating these forms as empty would incorrectly equate
 /// `Iterator<Item = u8>` with `Iterator<Item = u16>`.
-fn positional_generic_arguments(path: &Path) -> Option<&[GenericArg]> {
+pub(crate) fn positional_generic_arguments(path: &Path) -> Option<&[GenericArg]> {
     match path.args.as_deref() {
         None => Some(&[]),
         Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => {

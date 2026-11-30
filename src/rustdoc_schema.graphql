@@ -93,10 +93,11 @@ interface Item {
   deprecated: Boolean!
 
   """
-  Whether this item is eligible to be in the public API. This is true if both:
+  Whether this item is eligible to be in the public API. Eligibility requires all of the following:
   - The item is public, either explicitly (`pub`) or implicitly (like enum variants).
   - The item is visible in documentation, or is not visible but is deprecated,
     since deprecated items are assumed to have been part of the public API in the past.
+  - If the item is an inherent impl, its `inherent_with_private_self_type` property is false.
 
   Being eligible to be part of the public API *does not* make an item public API!
   An item that is not eligible by itself cannot be part of the public API,
@@ -148,10 +149,11 @@ interface GenericItem implements Item {
   deprecated: Boolean!
 
   """
-  Whether this item is eligible to be in the public API. This is true if both:
+  Whether this item is eligible to be in the public API. Eligibility requires all of the following:
   - The item is public, either explicitly (`pub`) or implicitly (like enum variants).
   - The item is visible in documentation, or is not visible but is deprecated,
     since deprecated items are assumed to have been part of the public API in the past.
+  - If the item is an inherent impl, its `inherent_with_private_self_type` property is false.
 
   Being eligible to be part of the public API *does not* make an item public API!
   An item that is not eligible by itself cannot be part of the public API,
@@ -1126,10 +1128,11 @@ type Impl implements Item & GenericItem {
   deprecated: Boolean!
 
   """
-  Whether this item is eligible to be in the public API. This is true if both:
+  Whether this item is eligible to be in the public API. Eligibility requires all of the following:
   - The item is public, either explicitly (`pub`) or implicitly (like enum variants).
   - The item is visible in documentation, or is not visible but is deprecated,
     since deprecated items are assumed to have been part of the public API in the past.
+  - If the item is an inherent impl, its `inherent_with_private_self_type` property is false.
 
   Being eligible to be part of the public API *does not* make an item public API!
   An item that is not eligible by itself cannot be part of the public API,
@@ -1153,6 +1156,27 @@ type Impl implements Item & GenericItem {
   unsafe: Boolean!
   negative: Boolean!
   synthetic: Boolean!
+
+  """
+  Whether rustdoc shows that this inherent impl's self type contains a struct,
+  enum, or union declared with non-public visibility. For example,
+  `impl Reader<Private>` returns `true` when `Private` is `pub(crate)`.
+  A `pub` type can still be used through type inference when a private module
+  prevents downstream code from naming it.
+
+  The analysis checks recorded type arguments and recurses into tuples, arrays,
+  slices, references, raw pointers, and function pointers. When a struct, enum,
+  or union declaration is available, it also follows omitted type defaults,
+  including further defaults used by those types.
+
+  For bounds written directly on `dyn Trait` and `impl Trait` in the self type,
+  the analysis checks type arguments, types assigned to associated types,
+  and inputs and outputs in `Fn`-style bounds. It skips trait and type aliases,
+  associated type projections, paths of unknown kind, and the inherent impl's own bounds.
+  It returns `false` for trait impls and whenever the available data does not
+  establish that the self type contains a private type.
+  """
+  inherent_with_private_self_type: Boolean!
 
   """
   Whether this impl applies to every combination of generic arguments permitted by

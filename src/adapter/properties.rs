@@ -538,6 +538,14 @@ pub(super) fn resolve_impl_property<'a, V: AsVertex<Vertex<'a>> + 'a>(
         "unsafe" => resolve_property_with(contexts, field_property!(as_impl, is_unsafe)),
         "negative" => resolve_property_with(contexts, field_property!(as_impl, is_negative)),
         "synthetic" => resolve_property_with(contexts, field_property!(as_impl, is_synthetic)),
+        "inherent_with_private_self_type" => resolve_property_with(contexts, move |vertex| {
+            let impl_ = vertex.as_impl().expect("expected an Impl vertex");
+            adapter
+                .crate_at_origin(vertex.origin)
+                .own_crate
+                .inherent_with_private_self_type(impl_)
+                .into()
+        }),
         "applies_to_all_owner_instantiations" => resolve_property_with(contexts, move |vertex| {
             let impl_ = vertex.as_impl().expect("expected an Impl vertex");
             let crate_ = &adapter.crate_at_origin(vertex.origin).own_crate;
