@@ -5,3 +5,17 @@ impl MultiMethodOwner {
 
     pub fn second(&self) {}
 }
+
+pub trait PointerMethods {
+    fn first() {}
+}
+
+impl PointerMethods for *const MultiMethodOwner {}
+
+pub struct Source;
+
+pub trait ReadFrom<T> {
+    fn read() {}
+}
+
+impl ReadFrom<Source> for MultiMethodOwner {}
