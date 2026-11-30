@@ -312,7 +312,10 @@ type Struct implements Item & Importable & ImplOwner & GenericItem {
 
   # edges from ImplOwner
   """
-  Any impl for this type.
+  The impls rustdoc lists under this type.
+
+  For example, rustdoc can list `impl From<Source> for Destination`
+  under both `Source` and `Destination`. The self type of that impl is `Destination`.
 
   All impl kinds are included:
   - inherent impls: `impl Foo`
@@ -462,7 +465,10 @@ type Enum implements Item & Importable & ImplOwner & GenericItem {
 
   # edges from ImplOwner
   """
-  Any impl for this type.
+  The impls rustdoc lists under this type.
+
+  For example, rustdoc can list `impl From<Source> for Destination`
+  under both `Source` and `Destination`. The self type of that impl is `Destination`.
 
   All impl kinds are included:
   - inherent impls: `impl Foo`
@@ -925,7 +931,10 @@ type Union implements Item & Importable & ImplOwner & GenericItem {
 
   # edges from ImplOwner
   """
-  Any impl for this type.
+  The impls rustdoc lists under this type.
+
+  For example, rustdoc can list `impl From<Source> for Destination`
+  under both `Source` and `Destination`. The self type of that impl is `Destination`.
 
   All impl kinds are included:
   - inherent impls: `impl Foo`
@@ -1081,7 +1090,10 @@ interface ImplOwner implements Item & Importable & GenericItem {
 
   # own edges
   """
-  Any impl for this type.
+  The impls rustdoc lists under this type.
+
+  For example, rustdoc can list `impl From<Source> for Destination`
+  under both `Source` and `Destination`. The self type of that impl is `Destination`.
 
   All impl kinds are included:
   - inherent impls: `impl Foo`

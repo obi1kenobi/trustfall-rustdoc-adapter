@@ -253,6 +253,18 @@ pub struct IndexedCrate<'a> {
     /// only holds associated function ("method") items!
     pub(crate) impl_method_index: Option<HashMap<ImplEntry<'a>, Vec<(&'a Item, &'a Item)>>>,
 
+    /// index: impl ID -> ID of one owner that lists the impl
+    ///
+    /// Rustdoc can list the same impl under both its self type and a trait argument.
+    /// For example, in `impl From<Source> for Destination`, `Destination` is the self type
+    /// and `Source` is the type argument to `From`.
+    ///
+    /// `impl_method_index` records this impl's methods under every owner that lists it.
+    /// A lookup by owner ID and method name can also find methods from other impls.
+    /// When resolving `Impl.method`, the adapter filters those entries by the starting impl's ID,
+    /// so either owner yields the same methods for that impl.
+    pub(crate) impl_owner_index: HashMap<Id, Id>,
+
     /// index: method ("owned function") `Id` -> the struct/enum/union/trait that defines it;
     /// functions at top level will not have an index entry here
     pub(crate) fn_owner_index: Option<HashMap<Id, &'a Item>>,
@@ -613,6 +625,26 @@ impl<'a> IndexedCrate<'a> {
     ) -> Self {
         let fn_owner_index = build_fn_owner_index(&crate_.index);
         let pub_item_kind_index = PubItemKindIndex::from_crate(crate_, &fn_owner_index);
+
+        let impl_owners = |owner: &'a Item| {
+            let impls = match &owner.inner {
+                rustdoc_types::ItemEnum::Struct(s) => s.impls.as_slice(),
+                rustdoc_types::ItemEnum::Enum(e) => e.impls.as_slice(),
+                rustdoc_types::ItemEnum::Union(u) => u.impls.as_slice(),
+                _ => &[],
+            };
+            impls.iter().map(move |&impl_id| (impl_id, owner.id))
+        };
+
+        #[cfg(feature = "rayon")]
+        let impl_owner_index = crate_
+            .index
+            .par_iter()
+            .flat_map_iter(|(_, owner)| impl_owners(owner))
+            .collect();
+        #[cfg(not(feature = "rayon"))]
+        let impl_owner_index = crate_.index.values().flat_map(impl_owners).collect();
+
         let variant_name_index = build_variant_name_index(&crate_.index);
 
         #[cfg(feature = "rayon")]
@@ -643,6 +675,7 @@ impl<'a> IndexedCrate<'a> {
             flags: None,
             imports_index: None,
             impl_method_index: None,
+            impl_owner_index,
             fn_owner_index: None,
             export_name_index: None,
             variant_name_index: None,

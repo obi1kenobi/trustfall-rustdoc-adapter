@@ -1,4 +1,4 @@
-use rustdoc_types::{Id, Impl, Item, ItemEnum, Type};
+use rustdoc_types::{Id, Impl, Item, ItemEnum};
 use trustfall::{
     FieldValue,
     provider::{
@@ -55,34 +55,6 @@ pub(crate) fn resolve_impl_methods<'a, V: AsVertex<Vertex<'a>> + 'a>(
     }
 }
 
-fn find_impl_owner_id(impl_vertex: &Impl) -> Option<&Id> {
-    let mut ty = &impl_vertex.for_;
-    loop {
-        match ty {
-            Type::ResolvedPath(path) => break Some(&path.id),
-            Type::BorrowedRef {
-                lifetime: _,
-                is_mutable: _,
-                type_,
-            } => {
-                ty = type_;
-            }
-            Type::RawPointer {
-                is_mutable: _,
-                type_,
-            } => {
-                ty = type_;
-            }
-            _ => {
-                // We encountered an `impl <X>` or `impl Trait for <X>` with an unexpected `<X>`.
-                // Ideally, this case would never happen.
-                // But since it did, let's fall back to the slow path.
-                break None;
-            }
-        }
-    }
-}
-
 fn resolve_method_from_candidate_value<'a>(
     adapter: &'a RustdocAdapter<'a>,
     vertex: &Vertex<'a>,
@@ -96,57 +68,48 @@ fn resolve_method_from_candidate_value<'a>(
         .as_ref()
         .expect("no impl index provided");
 
-    let impl_id = &vertex.as_item().expect("not an Item vertex").id;
+    let impl_item = vertex.as_item().expect("not an Impl item");
+    let impl_id = &impl_item.id;
     let impl_vertex = vertex.as_impl().expect("not an Impl vertex");
 
-    if let Some(impl_owner_id) = find_impl_owner_id(impl_vertex) {
-        match method_name {
-            CandidateValue::Impossible => Box::new(std::iter::empty()),
-            CandidateValue::Single(name) => {
-                let method_name = name.as_str().expect("method name was not a string");
-                resolve_impl_method_by_name(
-                    origin,
-                    impl_index,
-                    item_index,
-                    impl_owner_id,
-                    impl_id,
-                    method_name,
-                )
-            }
-            CandidateValue::Multiple(names) => Box::new(names.into_iter().flat_map(move |name| {
-                let method_name = name.as_str().expect("method name was not a string");
-                resolve_impl_method_by_name(
-                    origin,
-                    impl_index,
-                    item_index,
-                    impl_owner_id,
-                    impl_id,
-                    method_name,
-                )
-            })),
-            _ => {
-                // Fall back to the default slow path.
-                let impl_item = vertex.as_item().expect("not an Impl item");
-                resolve_methods_slow_path(
-                    impl_item,
-                    impl_vertex,
-                    origin,
-                    item_index,
-                    indexed_crate.stability_policy,
-                )
-            }
+    // The method index covers only impls that rustdoc lists under a struct, enum, or union.
+    // `Crate.item` can also reach unlisted impls, such as `impl Decode for String`.
+    // Without an owner ID, even a matching method would be absent from the index,
+    // so inspect the impl's methods directly.
+    let owner_id = indexed_crate.impl_owner_index.get(impl_id);
+    match (method_name, owner_id) {
+        (CandidateValue::Impossible, _) => Box::new(std::iter::empty()),
+        (CandidateValue::Single(name), Some(impl_owner_id)) => {
+            let method_name = name.as_str().expect("method name was not a string");
+            resolve_impl_method_by_name(
+                origin,
+                impl_index,
+                item_index,
+                impl_owner_id,
+                impl_id,
+                method_name,
+            )
         }
-    } else {
-        // We couldn't determine the Id of the item that owns this method.
-        // Fall back to the default slow path.
-        let impl_item = vertex.as_item().expect("not an Impl item");
-        resolve_methods_slow_path(
+        (CandidateValue::Multiple(names), Some(impl_owner_id)) => {
+            Box::new(names.into_iter().flat_map(move |name| {
+                let method_name = name.as_str().expect("method name was not a string");
+                resolve_impl_method_by_name(
+                    origin,
+                    impl_index,
+                    item_index,
+                    impl_owner_id,
+                    impl_id,
+                    method_name,
+                )
+            }))
+        }
+        _ => resolve_methods_slow_path(
             impl_item,
             impl_vertex,
             origin,
             item_index,
             indexed_crate.stability_policy,
-        )
+        ),
     }
 }
 
@@ -158,6 +121,7 @@ fn resolve_impl_method_by_name<'a>(
     impl_id: &'a Id,
     method_name: &str,
 ) -> VertexIterator<'a, Vertex<'a>> {
+    // TODO: Look up methods by impl ID and name to avoid scanning same-named methods.
     if let Some(method_ids) = impl_index.get(&(impl_owner_id, method_name)) {
         Box::new(
             method_ids
