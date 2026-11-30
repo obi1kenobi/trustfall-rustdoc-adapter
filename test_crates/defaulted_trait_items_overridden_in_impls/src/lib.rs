@@ -1,3 +1,5 @@
+#![feature(negative_impls)]
+
 //! Ensuring that defaulted items overridden by the impl don't show up twice in queries.
 //!
 //! It is not allowed for a `const` and `method` to have the same name.
@@ -44,3 +46,37 @@ struct SameNameExample;
 impl SameNameTrait for SameNameExample {
     type method = u8;
 }
+
+pub struct UsesDefaultCount;
+
+impl Iterator for UsesDefaultCount {
+    type Item = ();
+
+    fn next(&mut self) -> Option<()> {
+        None
+    }
+}
+
+impl UsesDefaultCount {
+    pub fn count(self) -> usize {
+        Iterator::count(self)
+    }
+}
+
+pub struct OverridesCount;
+
+impl Iterator for OverridesCount {
+    type Item = ();
+
+    fn next(&mut self) -> Option<()> {
+        None
+    }
+
+    fn count(self) -> usize {
+        0
+    }
+}
+
+pub struct NotAnIterator;
+
+impl !Iterator for NotAnIterator {}
