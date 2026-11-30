@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use rustdoc_types::{ItemEnum, WherePredicate};
 use trustfall::{
     FieldValue,
@@ -554,6 +556,42 @@ pub(super) fn resolve_impl_property<'a, V: AsVertex<Vertex<'a>> + 'a>(
                 ImplCoverage::NotAll => false.into(),
                 ImplCoverage::Unknown => FieldValue::Null,
             }
+        }),
+        "unresolved_provided_method_names" => resolve_property_with(contexts, move |vertex| {
+            let impl_ = vertex.as_impl().expect("expected an Impl vertex");
+            // Rustdoc can list trait defaults on negative impls, which supply no methods.
+            if impl_.is_negative || impl_.provided_trait_methods.is_empty() {
+                return FieldValue::List([].into());
+            }
+
+            let index = &adapter.crate_at_origin(vertex.origin).own_crate.inner.index;
+            let trait_path = impl_
+                .trait_
+                .as_ref()
+                .expect("inherent impl listed trait methods");
+            let trait_items = index.get(&trait_path.id).map_or(&[][..], |item| {
+                let ItemEnum::Trait(trait_) = &item.inner else {
+                    unreachable!("implemented trait was not a trait: {item:?}");
+                };
+                trait_.items.as_slice()
+            });
+
+            let mut names: BTreeSet<_> = impl_
+                .provided_trait_methods
+                .iter()
+                .map(String::as_str)
+                .collect();
+            // Rustdoc can list a provided method even when the impl overrides it.
+            // A trait method declaration resolves the name
+            // even if standard-library stability rules hide that default from the `method` edge.
+            for id in impl_.items.iter().chain(trait_items) {
+                if let Some(item) = index.get(id)
+                    && matches!(item.inner, ItemEnum::Function(_))
+                {
+                    names.remove(item.name.as_deref().expect("method had no name"));
+                }
+            }
+            names.into_iter().collect()
         }),
         _ => unreachable!("Impl property {property_name}"),
     }
