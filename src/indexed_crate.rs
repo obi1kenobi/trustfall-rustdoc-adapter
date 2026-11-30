@@ -2,7 +2,7 @@ use std::{borrow::Borrow, collections::hash_map::Entry, sync::Arc};
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
-use rustdoc_types::{Crate, Id, Item};
+use rustdoc_types::{Crate, Id, Impl, Item, ItemEnum};
 
 #[allow(
     unused_imports,
@@ -14,6 +14,7 @@ use crate::{
     hashtables::{HashMap, HashSet, IndexMap},
     item_flags::{ItemFlag, build_flags_index},
     stability::PublicApiStabilityPolicy,
+    type_privacy::TypePrivacy,
     visibility_tracker::VisibilityTracker,
 };
 
@@ -724,7 +725,25 @@ impl<'a> IndexedCrate<'a> {
     }
 
     pub(crate) fn public_api_eligible(&self, item: &Item) -> bool {
+        // RFC 2145 limits access to inherent associated items to the visibility
+        // of the impl's self type, even when the items are `pub`.
+        // If the self type is `Foo<Private>`, the privacy of the generic argument
+        // means the self type is private as well, regardless of whether `Foo` is `pub`.
+        // https://rust-lang.github.io/rfcs/2145-type-privacy.html#additional-restrictions-for-associated-items
         self.stability_policy.public_api_eligible(item)
+            && !matches!(&item.inner, ItemEnum::Impl(impl_) if self.inherent_with_private_self_type(impl_))
+    }
+
+    pub(crate) fn inherent_with_private_self_type(&self, impl_: &Impl) -> bool {
+        if impl_.trait_.is_some() {
+            return false;
+        }
+
+        match TypePrivacy::of(&impl_.for_, self.inner) {
+            TypePrivacy::ContainsPrivateType => true,
+            // The property requires evidence that the self type contains a private type.
+            TypePrivacy::NoPrivateType | TypePrivacy::Unknown => false,
+        }
     }
 
     pub(crate) fn effective_function_constness(
@@ -1420,7 +1439,10 @@ mod tests {
     use itertools::Itertools;
     use rustdoc_types::{Crate, Id};
 
-    use crate::{ImportablePath, IndexedCrate, test_util::load_pregenerated_rustdoc};
+    use crate::{
+        ImportablePath, IndexedCrate, test_util::load_pregenerated_rustdoc,
+        type_privacy::TypePrivacy,
+    };
 
     fn find_item_id<'a>(crate_: &'a Crate, name: &str) -> &'a Id {
         crate_
@@ -1668,6 +1690,49 @@ mod tests {
             !indexed_crate
                 .manually_inlined_builtin_traits
                 .contains_key(id)
+        );
+    }
+
+    fn type_alias_target_privacy(rustdoc: &Crate, name: &str) -> TypePrivacy {
+        let item = &rustdoc.index[find_item_id(rustdoc, name)];
+        let rustdoc_types::ItemEnum::TypeAlias(alias) = &item.inner else {
+            panic!("{name} must be a type alias");
+        };
+        TypePrivacy::of(&alias.type_, rustdoc)
+    }
+
+    /// Both `Unknown` and `NoPrivateType` yield `false` for `inherent_with_private_self_type`.
+    /// Check the classification directly to verify that neither the public type default
+    /// nor the const default leaves privacy unknown.
+    #[test]
+    fn self_type_privacy_with_omitted_generic_arguments() {
+        let rustdoc = load_pregenerated_rustdoc("pub_generic_type_alias_omitted_default");
+        assert_eq!(
+            type_alias_target_privacy(&rustdoc, "NonGenericType"),
+            TypePrivacy::NoPrivateType
+        );
+        assert_eq!(
+            type_alias_target_privacy(&rustdoc, "NonGenericConst"),
+            TypePrivacy::NoPrivateType
+        );
+    }
+
+    /// Both aliases reuse the same public default.
+    /// The explicit argument in `ExplicitProjection` still needs its own privacy check.
+    /// It resolves to `Private`, but the fixture's rustdoc omits
+    /// the `Iterator` impl for `Once<T>` that defines `Item`, leaving privacy `Unknown`.
+    /// Check the classification directly because `inherent_with_private_self_type`
+    /// returns `false` for both classifications.
+    #[test]
+    fn a_repeated_default_preserves_explicit_argument_privacy() {
+        let rustdoc = load_pregenerated_rustdoc("inherent_impl_privacy");
+        assert_eq!(
+            type_alias_target_privacy(&rustdoc, "PublicDefaults"),
+            TypePrivacy::NoPrivateType
+        );
+        assert_eq!(
+            type_alias_target_privacy(&rustdoc, "ExplicitProjection"),
+            TypePrivacy::Unknown
         );
     }
 

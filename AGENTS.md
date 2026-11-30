@@ -22,6 +22,9 @@ Never construct `rustdoc_types` values by hand in tests; use a test crate to mak
 the construct instead. Prefer to test them by querying that crate through Trustfall whenever
 possible and pragmatic, rather than manipulating `rustdoc_types` values directly.
 
+In every Trustfall query, start each edge and each property on its own line,
+even when an edge selects only one field.
+
 ## Basics
 
 Start sessions by reading the `CONTRIBUTING.md` file. The first time you read, write,
