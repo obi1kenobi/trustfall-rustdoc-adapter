@@ -6,6 +6,7 @@ mod indexed_crate;
 mod item_flags;
 mod sealed_trait;
 mod stability;
+mod type_privacy;
 mod visibility_tracker;
 
 #[cfg(test)]
