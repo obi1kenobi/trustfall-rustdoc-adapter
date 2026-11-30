@@ -10690,6 +10690,126 @@ fn impl_lookup_by_method_name_optimization() {
 }
 
 #[test]
+fn method_lookup_on_external_self_type() {
+    get_test_data!(data, impl_for_external_type);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Impl {
+                implemented_trait {
+                    bare_name @filter(op: "=", value: ["$trait"])
+                }
+                method {
+                    name @output @filter(op: "=", value: ["$method"])
+                }
+            }
+        }
+    }
+}
+"#;
+    let rows: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "trait" => "Decode", "method" => "read" },
+    )
+    .expect("failed to query methods on the external self type")
+    .collect();
+
+    assert_eq!(rows, [btreemap! { "name".into() => "read".into() }]);
+}
+
+/// The parameter list distinguishes the pointer impl's inherited `first()`
+/// from the pointee's inherent `first(&self)`. Only the pointee defines `second(&self)`.
+#[test]
+fn method_lookup_on_pointer_impl_returns_its_own_trait_default() {
+    get_test_data!(data, method_lookup_optimization);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Impl {
+                implemented_trait {
+                    bare_name @filter(op: "=", value: ["$trait"])
+                }
+                method {
+                    name @output @filter(op: "one_of", value: ["$methods"])
+                    parameter @fold {
+                        parameters: name @output
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "trait" => FieldValue::from("PointerMethods"),
+        "methods" => FieldValue::from(vec!["first", "second", "missing"]),
+    };
+    let rows: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to query methods on the pointer impl")
+    .collect();
+
+    assert_eq!(
+        rows,
+        [btreemap! {
+            "name".into() => "first".into(),
+            "parameters".into() => FieldValue::List([].into()),
+        }]
+    );
+}
+
+/// Filtering for `read` finds `impl ReadFrom<Source> for MultiMethodOwner`
+/// through either type that lists it.
+#[test]
+fn method_lookup_finds_impl_under_each_type_that_lists_it() {
+    get_test_data!(data, method_lookup_optimization);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                owner: name @output
+                impl {
+                    method {
+                        name @filter(op: "=", value: ["$method"])
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let mut owners: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "method" => "read" },
+    )
+    .expect("failed to query the shared impl's method")
+    .map(|row| {
+        row["owner"]
+            .as_str()
+            .expect("missing owner name")
+            .to_owned()
+    })
+    .collect();
+    owners.sort_unstable();
+
+    assert_eq!(owners, ["MultiMethodOwner", "Source"]);
+}
+
+#[test]
 fn impl_lookup_by_multiple_method_names_visits_each_impl_once() {
     get_test_data!(data, method_lookup_optimization);
     let adapter = RustdocAdapter::new(&data, None);
