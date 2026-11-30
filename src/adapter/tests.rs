@@ -5213,6 +5213,83 @@ fn defaulted_trait_items_overridden_in_impls() {
     similar_asserts::assert_eq!(expected_results, results,);
 }
 
+/// This test relies on rustdoc omitting the declaration of `Iterator::count`.
+/// If rustdoc starts including it, use another external trait default
+/// whose declaration rustdoc still omits.
+#[test]
+fn only_the_iterator_impl_inheriting_count_lists_it_as_unresolved() {
+    get_test_data!(data, defaulted_trait_items_overridden_in_impls);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                owner: name @output
+
+                impl {
+                    unresolved_provided_method_names @filter(op: "contains", value: ["$method"])
+
+                    implemented_trait {
+                        bare_name @filter(op: "=", value: ["$trait"])
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! { "trait" => "Iterator", "method" => "count" };
+
+    let results: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to query unresolved Iterator methods")
+    .collect();
+
+    assert_eq!(
+        results,
+        [btreemap! { "owner".into() => "UsesDefaultCount".into() }]
+    );
+}
+
+#[test]
+fn inherent_impl_has_no_unresolved_provided_methods() {
+    get_test_data!(data, defaulted_trait_items_overridden_in_impls);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                name @filter(op: "=", value: ["$owner"])
+
+                inherent_impl {
+                    unresolved_provided_method_names @output
+                }
+            }
+        }
+    }
+}
+"#;
+    let results: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "owner" => "UsesDefaultCount" },
+    )
+    .expect("failed to query inherent impl")
+    .collect();
+
+    assert_eq!(
+        results,
+        [btreemap! { "unresolved_provided_method_names".into() => FieldValue::List([].into()) }]
+    );
+}
+
 #[test]
 fn defaulted_trait_items_overridden_in_impls_when_looked_up_by_name() {
     get_test_data!(data, defaulted_trait_items_overridden_in_impls);
@@ -9576,6 +9653,48 @@ fn rust_std_impl_methods_hide_omitted_unstable_defaults() {
     ];
     expected_results.sort_unstable();
     similar_asserts::assert_eq!(expected_results, results);
+}
+
+#[test]
+fn resolved_trait_defaults_do_not_become_unresolved_under_std_stability_rules() {
+    get_rust_std_test_data!(data, rust_std_stability);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                name @filter(op: "=", value: ["$owner"])
+
+                impl {
+                    unresolved_provided_method_names @output
+
+                    implemented_trait {
+                        bare_name @filter(op: "=", value: ["$trait"])
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "owner" => "DefaultStabilityImplOmittingDefaults",
+        "trait" => "DefaultStabilityTrait",
+    };
+    let results: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to query impl with stable and unstable defaults")
+    .collect();
+
+    assert_eq!(
+        results,
+        [btreemap! { "unresolved_provided_method_names".into() => FieldValue::List([].into()) }]
+    );
 }
 
 #[test]
