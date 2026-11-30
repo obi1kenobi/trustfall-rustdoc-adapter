@@ -4827,6 +4827,191 @@ fn enum_variant_public_api_eligible() {
     similar_asserts::assert_eq!(expected_results, results);
 }
 
+#[test]
+fn inherent_impl_self_type_privacy_and_public_api_eligibility() {
+    get_test_data!(data, inherent_impl_privacy);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        root_module {
+            crate_id @tag(name: "local_crate")
+        }
+        item {
+            ... on Impl {
+                inherent_with_private_self_type @output
+                public_api_eligible @output
+                associated_constant {
+                    crate_id @filter(op: "=", value: ["%local_crate"])
+                    name @output
+                }
+            }
+        }
+    }
+}
+"#;
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+    struct Output {
+        name: String,
+        inherent_with_private_self_type: bool,
+        public_api_eligible: bool,
+    }
+
+    let mut expected = vec![
+        Output {
+            name: "PRIVATE_OWNER".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PRIVATE_ARGUMENT".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PRIVATE_DEFAULT".into(),
+            // `impl WithPrivateDefault<8>` is not public API eligible because
+            // of the `T` value (the default) being private.
+            // This constant cannot be used due to type privacy.
+            //
+            // A general-case `impl<const N: usize, T> WithPrivateDefault<N, T>` impl
+            // would be public API because it generalizes over `T` rather than reusing
+            // the private default value.
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "OVERRIDDEN_PRIVATE_DEFAULT".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+        Output {
+            name: "NESTED_PRIVATE_DEFAULT".into(),
+            // The omitted argument to `WithNestedDefault` defaults to `WithPrivateDefault<8>`,
+            // whose omitted type argument defaults to `Option<Private>`.
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "DIFFERENT_OMITTED_ARGUMENTS".into(),
+            // All three uses of `TwoDefaults` omit the second argument.
+            // Only the middle use omits the first argument, which defaults to `Private`.
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "CRATE_VISIBLE_ARGUMENT".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "NESTED_RESTRICTED_ARGUMENT".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "INFERRED_PUBLIC_ARGUMENT".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+        Output {
+            name: "PRIVATE_CALLBACK_INPUT".into(),
+            // In `Reader::PRIVATE_CALLBACK_INPUT`, Rust infers `Reader<fn(&[Private])>`.
+            // The callback parameter contains `Private`, so Rust rejects that self type
+            // even though the constant is public and has type `()`.
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PRIVATE_CALLBACK_RETURN".into(),
+            // `Reader::PRIVATE_CALLBACK_RETURN` fails the same self-type privacy check.
+            // The return type `([*const Private; 2], usize)` contains `Private`
+            // as the pointee of the raw pointers.
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PRIVATE_TRAIT_ARGUMENT".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PRIVATE_ITERATOR_ITEM".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PUBLIC_ITERATOR_ITEM".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+        Output {
+            name: "PRIVATE_FN_INPUT".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PRIVATE_FN_OUTPUT".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PUBLIC_FN_INPUT_AND_OUTPUT".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+        Output {
+            name: "UNUSED_TRAIT_ALIAS_ARGUMENT".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+        Output {
+            name: "PRIVATE_OPAQUE_ITEM".into(),
+            inherent_with_private_self_type: true,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "PUBLIC_OPAQUE_ITEM".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+        Output {
+            name: "GENERIC".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+        Output {
+            name: "HIDDEN_IMPL".into(),
+            inherent_with_private_self_type: false,
+            public_api_eligible: false,
+        },
+        Output {
+            name: "TRAIT_CONSTANT".into(),
+            // This impl is eligible because downstream code can use it through `T: Limit`.
+            // Suppose a downstream crate implements a trait method `fn visit<T: Limit>(_: T)`.
+            // When the defining crate passes a `Reader<Private>` to `visit`,
+            // the method can read `<T as Limit>::TRAIT_CONSTANT` without naming `Private`.
+            inherent_with_private_self_type: false,
+            public_api_eligible: true,
+        },
+    ];
+    expected.sort_unstable();
+
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        BTreeMap::<&str, &str>::new(),
+    )
+    .expect("failed to run query")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+
+    similar_asserts::assert_eq!(expected, results);
+}
+
 /// Trait associated items have as-if-public visibility by default.
 #[test]
 fn trait_associated_items_public_api_eligible() {
