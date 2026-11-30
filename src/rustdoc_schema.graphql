@@ -1239,6 +1239,18 @@ type Impl implements Item & GenericItem {
   """
   applies_to_all_owner_instantiations: Boolean
 
+  """
+  Names that rustdoc lists as provided methods on a positive trait impl.
+  A name appears here only if rustdoc records no matching method declaration
+  on either the trait or the impl, meaning the `method` edge will not have an entry
+  for that method even though it is known to have a provided implementation
+  in the trait declaration.
+
+  Without the method signature or bounds,
+  the name alone cannot show whether a particular call compiles.
+  """
+  unresolved_provided_method_names: [String!]!
+
   # edges from Item
   span: Span
   attribute: [Attribute!]
@@ -1266,7 +1278,10 @@ type Impl implements Item & GenericItem {
   # blanket: GenericType
 
   """
-  Methods defined in this impl.
+  Methods defined directly in this impl, plus trait-provided default methods that this impl uses
+  without overriding.
+
+  See `unresolved_provided_method_names` for defaults whose declarations are missing.
   """
   method: [Method!]
 
