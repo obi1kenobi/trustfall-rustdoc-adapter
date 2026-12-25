@@ -239,19 +239,26 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The setup action runs `cargo --version`. Install Rust before checkout
+      # in both package jobs so that command cannot read repository configuration.
+      - name: Install rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          cache: false
+          rustflags: ""
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: false
-          rustflags: ""
-
       - name: Verify package
-        run: cargo publish --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --dry-run --locked
+        # Verify with the same Cargo configuration used for publishing.
+        # The setup action's toolchain override only applies in the checkout,
+        # so both jobs use `+stable` explicitly in the temporary directory.
+        working-directory: ${{ runner.temp }}
+        run: cargo +stable publish --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --dry-run --locked
 
   # This job handles write credentials but never checks out or executes repository code.
   tag-version:
@@ -370,16 +377,17 @@ jobs:
       contents: read
       id-token: write     # Required for OIDC token exchange (Trusted Publishing)
     steps:
+      - name: Install rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          cache: false
+          rustflags: ""
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: false
-          rustflags: ""
 
       # For Trusted Publishing:
       # https://crates.io/docs/trusted-publishing
@@ -394,7 +402,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --no-verify --locked
+        run: cargo +stable publish --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --no-verify --locked
 
   did-version-change:
     name: Check if version changed
@@ -408,6 +416,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          cache: false
+          rustflags: ""
 
       - id: check
         run: |
