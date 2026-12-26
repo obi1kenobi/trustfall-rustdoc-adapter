@@ -101,12 +101,7 @@ pub(super) fn resolve_crate_edge<'a, V: AsVertex<Vertex<'a>> + 'a>(
         }
         "ffi_exported_function" => resolve_neighbors_with(contexts, move |vertex| {
             let origin = vertex.origin;
-            let export_name_index = &adapter
-                .crate_at_origin(origin)
-                .own_crate
-                .export_name_index
-                .as_ref()
-                .expect("export_name_index was never constructed");
+            let export_name_index = &adapter.crate_at_origin(origin).own_crate.export_name_index;
 
             Box::new(
                 export_name_index
