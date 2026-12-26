@@ -94,12 +94,7 @@ fn resolve_impl_based_on_method_name_candidate<'a>(
     method_name: CandidateValue<FieldValue>,
 ) -> VertexIterator<'a, Vertex<'a>> {
     let origin = vertex.origin;
-    let impl_index = adapter
-        .crate_at_origin(origin)
-        .own_crate
-        .impl_method_index
-        .as_ref()
-        .expect("no impl index present");
+    let impl_index = &adapter.crate_at_origin(origin).own_crate.impl_method_index;
 
     let item_id = &vertex.as_item().expect("not an item").id;
     match method_name {

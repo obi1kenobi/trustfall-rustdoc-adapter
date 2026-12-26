@@ -99,21 +99,14 @@ pub(crate) fn resolve_enum_variant<'a, V: AsVertex<Vertex<'a>> + 'a>(
         dynamic_value.resolve_with(&adapter, contexts, move |vertex, candidate| {
             let origin = vertex.origin;
             let item_vertex = vertex.as_item().expect("vertex is not an item.");
-            let item_index = &adapter.crate_at_origin(origin).own_crate.inner.index;
-
-            let variant_name_index = adapter
-                .crate_at_origin(origin)
-                .own_crate
-                .variant_name_index
-                .as_ref()
-                .expect("variant_name_index was never constructed");
+            let indexed_crate = &adapter.crate_at_origin(origin).own_crate;
 
             resolve_enum_variant_by_candidate_value(
                 origin,
                 item_vertex,
                 candidate,
-                variant_name_index,
-                item_index,
+                &indexed_crate.variant_name_index,
+                &indexed_crate.inner.index,
             )
         })
     } else if let Some(name_value) = resolve_info
@@ -123,21 +116,14 @@ pub(crate) fn resolve_enum_variant<'a, V: AsVertex<Vertex<'a>> + 'a>(
         resolve_neighbors_with(contexts, move |vertex| {
             let origin = vertex.origin;
             let item_vertex = vertex.as_item().expect("vertex is not an item.");
-            let item_index = &adapter.crate_at_origin(origin).own_crate.inner.index;
-
-            let variant_name_index = adapter
-                .crate_at_origin(origin)
-                .own_crate
-                .variant_name_index
-                .as_ref()
-                .expect("variant_name_index was never constructed");
+            let indexed_crate = &adapter.crate_at_origin(origin).own_crate;
 
             resolve_enum_variant_by_candidate_value(
                 origin,
                 item_vertex,
                 name_value.clone(),
-                variant_name_index,
-                item_index,
+                &indexed_crate.variant_name_index,
+                &indexed_crate.inner.index,
             )
         })
     } else {

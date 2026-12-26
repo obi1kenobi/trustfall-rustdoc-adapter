@@ -297,11 +297,7 @@ fn size_bound_blanket_is_satisfiable() {
         ),
     ] {
         let impl_ = shared_reference_clone_impl(&data);
-        let flags = data
-            .own_crate
-            .flags
-            .as_ref()
-            .expect("trait flags must be indexed");
+        let flags = &data.own_crate.flags;
         let unconditional_bounds_satisfiable = is_externally_satisfiable_blanket_impl_shim(
             &CORE.index,
             impl_,
