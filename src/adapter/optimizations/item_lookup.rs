@@ -520,9 +520,9 @@ fn resolve_items_slow_path<'a>(
             // We don't consider methods as top-level items in a crate.
             // We should only return methods as owned items within a trait or impl.
             // If we are to return this item, then either the item isn't a function at all,
-            // or it's a top-level function (i.e. has no owner listed in the index).
+            // or it's a top-level function (i.e. its ID isn't in `owned_function_ids`).
             !matches!(item.inner, rustdoc_types::ItemEnum::Function(..))
-                || !crate_vertex.fn_owner_index.contains_key(&item.id)
+                || !crate_vertex.owned_function_ids.contains(&item.id)
         });
 
     resolve_item_vertices(crate_vertex, origin, items)

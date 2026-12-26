@@ -1,8 +1,5 @@
 use rustdoc_types::{Crate, GenericArgs, Id, Item, ItemEnum, TypeAlias, Visibility};
 
-#[cfg(feature = "rayon")]
-use rayon::prelude::*;
-
 use crate::{
     ImportablePath,
     attributes::Attribute,
@@ -30,17 +27,15 @@ impl<'a> VisibilityTracker<'a> {
         let mut visible_parent_edges =
             compute_parent_edges_for_public_items(crate_, stability_policy);
 
-        #[cfg(feature = "rayon")]
-        let iter = visible_parent_edges.par_iter_mut();
-        #[cfg(not(feature = "rayon"))]
-        let iter = visible_parent_edges.iter_mut();
-
         // Sort and deduplicate parent edges.
         // This ensures a consistent order, since queries can observe this order directly.
-        iter.for_each(|(_id, parent_edges)| {
+        //
+        // Keep this loop sequential to avoid the temporary vector `rayon` allocates
+        // for `HashMap::par_iter_mut()`. Parallelizing this loop didn't seem to improve perf.
+        for parent_edges in visible_parent_edges.values_mut() {
             parent_edges.sort_unstable();
             parent_edges.dedup();
-        });
+        }
 
         Self {
             inner: crate_,
