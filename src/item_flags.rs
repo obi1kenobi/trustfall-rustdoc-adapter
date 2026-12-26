@@ -236,13 +236,11 @@ impl Reachability {
     }
 }
 
-pub(crate) fn build_flags_index(
+pub(crate) fn initialize_flags(
     index: &HashMap<Id, Item>,
     paths: &HashMap<Id, ItemSummary>,
-    imports_index: &HashMap<Path<'_>, Vec<(&Item, Modifiers)>>,
-    stability_policy: PublicApiStabilityPolicy,
 ) -> HashMap<Id, ItemFlag> {
-    let mut flags: HashMap<Id, ItemFlag> = index
+    index
         .iter()
         .map(|(id, item)| {
             let mut flags = ItemFlag::default();
@@ -258,14 +256,21 @@ pub(crate) fn build_flags_index(
             }
             (*id, flags)
         })
-        .collect();
+        .collect()
+}
 
+pub(crate) fn compute_reachability_and_sealing(
+    index: &HashMap<Id, Item>,
+    mut flags: HashMap<Id, ItemFlag>,
+    imports_index: &HashMap<Path<'_>, Vec<(&Item, Modifiers)>>,
+    stability_policy: PublicApiStabilityPolicy,
+) -> HashMap<Id, ItemFlag> {
     // First, initialize the flags of all top-level importable items.
     imports_index
         .values()
         .flatten()
         .for_each(|(item, modifiers)| {
-            let flag = flags.entry(item.id).or_default();
+            let flag = flags.get_mut(&item.id).expect("missing flag for item");
             if modifiers.public_api() {
                 flag.set_pub_reachable();
             } else {

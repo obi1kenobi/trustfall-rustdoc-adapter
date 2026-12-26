@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, collections::hash_map::Entry, sync::Arc};
 
 #[cfg(feature = "rayon")]
-use rayon::prelude::*;
+use rayon::{join, prelude::*};
 use rustdoc_types::{Crate, Id, Impl, Item, ItemEnum, Stability, StabilityLevel};
 
 #[allow(
@@ -12,7 +12,7 @@ use crate::hashtables::HashMapExt as _;
 use crate::{
     adapter::supported_item_kind,
     hashtables::{HashMap, HashSet, IndexMap},
-    item_flags::{ItemFlag, build_flags_index},
+    item_flags::{ItemFlag, compute_reachability_and_sealing, initialize_flags},
     stability::PublicApiStabilityPolicy,
     type_privacy::TypePrivacy,
     visibility_tracker::VisibilityTracker,
@@ -241,17 +241,17 @@ pub struct IndexedCrate<'a> {
     pub(crate) stability_policy: PublicApiStabilityPolicy,
 
     /// index: importable name (in any namespace) -> list of items under that name
-    pub(crate) imports_index: Option<HashMap<Path<'a>, Vec<(&'a Item, Modifiers)>>>,
+    pub(crate) imports_index: HashMap<Path<'a>, Vec<(&'a Item, Modifiers)>>,
 
     /// index: item ID -> bit flags recording yes-no indicators for various item states
     ///
     /// For manually inlined built-in traits absent from rustdoc's index, only sealing
     /// information is populated.
-    pub(crate) flags: Option<HashMap<Id, ItemFlag>>,
+    pub(crate) flags: HashMap<Id, ItemFlag>,
 
     /// index: impl owner + impl'd method item name -> list of (impl itself, the named item));
     /// only holds associated function ("method") items!
-    pub(crate) impl_method_index: Option<HashMap<ImplEntry<'a>, Vec<(&'a Item, &'a Item)>>>,
+    pub(crate) impl_method_index: HashMap<ImplEntry<'a>, Vec<(&'a Item, &'a Item)>>,
 
     /// index: impl ID -> ID of one owner that lists the impl
     ///
@@ -267,18 +267,17 @@ pub struct IndexedCrate<'a> {
 
     /// index: method ("owned function") `Id` -> the struct/enum/union/trait that defines it;
     /// functions at top level will not have an index entry here
-    pub(crate) fn_owner_index: Option<HashMap<Id, &'a Item>>,
+    pub(crate) fn_owner_index: HashMap<Id, &'a Item>,
 
     /// index: function export name (`#[no_mangle]` or `#[export_name = "..."]` attribute)
     /// -> function item with that export name; exported symbol names must be unique.
-    pub(crate) export_name_index: Option<HashMap<&'a str, &'a Item>>,
+    pub(crate) export_name_index: HashMap<&'a str, &'a Item>,
 
     /// index: kind of public top-level item -> `IndexMap<Id, &'a Item>` of that kind
     pub(crate) pub_item_kind_index: PubItemKindIndex<'a>,
 
     /// index: enum id + variant name -> variant, index of variant inside enum.
-    #[expect(clippy::type_complexity)]
-    pub(crate) variant_name_index: Option<HashMap<(Id, &'a str), (&'a Item, usize)>>,
+    pub(crate) variant_name_index: HashMap<(Id, &'a str), (&'a Item, usize)>,
 
     /// index: variant id -> owning enum, index of variant inside enum.
     pub(crate) variant_owner_index: HashMap<Id, (&'a Item, usize)>,
@@ -340,7 +339,7 @@ impl<'a> PubItemKindIndex<'a> {
     }
 
     fn from_crate(crate_: &'a Crate, fn_owner_index: &HashMap<Id, &'a Item>) -> Self {
-        // Parallel construction takes significantly longer than single-threaded.
+        // Parallelizing this pass over items is slower than a sequential fold.
         // See https://github.com/obi1kenobi/trustfall-rustdoc-adapter/pull/902#issuecomment-3054606032
         // for a comparison of the runtimes.
         let iter = crate_.index.values();
@@ -490,10 +489,10 @@ impl<K: std::cmp::Eq + std::hash::Hash, V> MapList<K, V> {
 ///
 /// When compiled using the `rayon` feature, build it in parallel. Specifically, this paralelizes
 /// the work of gathering all of the impls for the items in the index.
-fn build_impl_index(
+fn build_impl_method_index(
     index: &HashMap<Id, Item>,
     stability_policy: PublicApiStabilityPolicy,
-) -> MapList<ImplEntry<'_>, (&Item, &Item)> {
+) -> HashMap<ImplEntry<'_>, Vec<(&Item, &Item)>> {
     #[cfg(feature = "rayon")]
     let iter = index.par_iter();
     #[cfg(not(feature = "rayon"))]
@@ -611,7 +610,65 @@ fn build_impl_index(
             impl_entries.chain(trait_provided_items)
         })
     })
-    .collect()
+    .collect::<MapList<_, _>>()
+    .into_inner()
+}
+
+#[cfg(not(feature = "rayon"))]
+#[inline(always)]
+fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
+    (left(), right())
+}
+
+fn build_imports_index<'a>(
+    crate_: &'a Crate,
+    visibility_tracker: &VisibilityTracker<'a>,
+) -> HashMap<Path<'a>, Vec<(&'a Item, Modifiers)>> {
+    #[cfg(feature = "rayon")]
+    let iter = crate_.index.par_iter();
+    #[cfg(not(feature = "rayon"))]
+    let iter = crate_.index.iter();
+
+    iter.filter_map(|(id, item)| {
+        if !supported_item_kind(item) {
+            return None;
+        }
+        let importable_paths = visibility_tracker.collect_publicly_importable_names(id.0);
+
+        #[cfg(feature = "rayon")]
+        let iter = importable_paths.into_par_iter();
+        #[cfg(not(feature = "rayon"))]
+        let iter = importable_paths.into_iter();
+
+        Some(
+            iter.map(move |importable_path| {
+                (importable_path.path, (item, importable_path.modifiers))
+            }),
+        )
+    })
+    .flatten()
+    .collect::<MapList<_, _>>()
+    .into_inner()
+}
+
+fn build_impl_owner_index<'a>(index: &'a HashMap<Id, Item>) -> HashMap<Id, Id> {
+    let impl_owners = |owner: &'a Item| {
+        let impls = match &owner.inner {
+            rustdoc_types::ItemEnum::Struct(s) => s.impls.as_slice(),
+            rustdoc_types::ItemEnum::Enum(e) => e.impls.as_slice(),
+            rustdoc_types::ItemEnum::Union(u) => u.impls.as_slice(),
+            _ => &[],
+        };
+        impls.iter().map(move |&impl_id| (impl_id, owner.id))
+    };
+
+    #[cfg(feature = "rayon")]
+    return index
+        .par_iter()
+        .flat_map_iter(|(_, owner)| impl_owners(owner))
+        .collect();
+    #[cfg(not(feature = "rayon"))]
+    return index.values().flat_map(impl_owners).collect();
 }
 
 impl<'a> IndexedCrate<'a> {
@@ -623,41 +680,85 @@ impl<'a> IndexedCrate<'a> {
         crate_: &'a Crate,
         stability_policy: PublicApiStabilityPolicy,
     ) -> Self {
-        let fn_owner_index = build_fn_owner_index(&crate_.index);
-        let pub_item_kind_index = PubItemKindIndex::from_crate(crate_, &fn_owner_index);
-
-        let impl_owners = |owner: &'a Item| {
-            let impls = match &owner.inner {
-                rustdoc_types::ItemEnum::Struct(s) => s.impls.as_slice(),
-                rustdoc_types::ItemEnum::Enum(e) => e.impls.as_slice(),
-                rustdoc_types::ItemEnum::Union(u) => u.impls.as_slice(),
-                _ => &[],
-            };
-            impls.iter().map(move |&impl_id| (impl_id, owner.id))
+        let build_public_api = || {
+            // Flag initialization needs only rustdoc's items and canonical paths.
+            // Reachability depends on resolved import paths, and sealing depends on reachability.
+            let ((visibility_tracker, imports_index), initial_flags) = join(
+                || {
+                    let tracker = VisibilityTracker::from_crate(crate_, stability_policy);
+                    let imports = build_imports_index(crate_, &tracker);
+                    (tracker, imports)
+                },
+                || initialize_flags(&crate_.index, &crate_.paths),
+            );
+            let flags = compute_reachability_and_sealing(
+                &crate_.index,
+                initial_flags,
+                &imports_index,
+                stability_policy,
+            );
+            (visibility_tracker, imports_index, flags)
         };
 
-        #[cfg(feature = "rayon")]
-        let impl_owner_index = crate_
-            .index
-            .par_iter()
-            .flat_map_iter(|(_, owner)| impl_owners(owner))
-            .collect();
-        #[cfg(not(feature = "rayon"))]
-        let impl_owner_index = crate_.index.values().flat_map(impl_owners).collect();
+        let build_item_kinds = || {
+            let fn_owner_index = build_fn_owner_index(&crate_.index);
+            let pub_item_kind_index = PubItemKindIndex::from_crate(crate_, &fn_owner_index);
+            (fn_owner_index, pub_item_kind_index)
+        };
 
-        let variant_name_index = build_variant_name_index(&crate_.index);
+        let build_variants = || {
+            let variant_name_index = build_variant_name_index(&crate_.index);
 
-        #[cfg(feature = "rayon")]
-        let iter = variant_name_index.par_iter();
-        #[cfg(not(feature = "rayon"))]
-        let iter = variant_name_index.iter();
+            #[cfg(feature = "rayon")]
+            let iter = variant_name_index.par_iter();
+            #[cfg(not(feature = "rayon"))]
+            let iter = variant_name_index.iter();
 
-        let variant_owner_index = iter
-            .map(|((enum_id, _), (variant, index))| (variant.id, (&crate_.index[enum_id], *index)))
-            .collect();
+            let variant_owner_index = iter
+                .map(|((enum_id, _), (variant, index))| {
+                    (variant.id, (&crate_.index[enum_id], *index))
+                })
+                .collect();
+            (variant_name_index, variant_owner_index)
+        };
 
-        let (manually_inlined_builtin_traits, sized_trait) =
-            create_manually_inlined_builtin_traits(crate_);
+        let build_items = || join(build_item_kinds, build_variants);
+        let build_impls = || {
+            join(
+                || build_impl_owner_index(&crate_.index),
+                || build_impl_method_index(&crate_.index, stability_policy),
+            )
+        };
+        let build_traits_and_exports = || {
+            join(
+                || create_manually_inlined_builtin_traits(crate_),
+                || build_export_name_index(&crate_.index),
+            )
+        };
+
+        let ((api, items), (impls, traits_and_exports)) = join(
+            || join(build_public_api, build_items),
+            || join(build_impls, build_traits_and_exports),
+        );
+        let (visibility_tracker, imports_index, mut flags) = api;
+        let (item_kinds, variants) = items;
+        let (fn_owner_index, pub_item_kind_index) = item_kinds;
+        let (variant_name_index, variant_owner_index) = variants;
+        let (impl_owner_index, impl_method_index) = impls;
+        let ((manually_inlined_builtin_traits, sized_trait), export_name_index) =
+            traits_and_exports;
+
+        // Supply sealing metadata for built-in traits whose definitions are absent.
+        // Full definitions, including compiler-provided size traits, were analyzed above.
+        for id in manually_inlined_builtin_traits.keys() {
+            flags.entry(*id).or_insert_with(|| {
+                let mut flags = ItemFlag::default();
+                if *id == sized_trait {
+                    flags.set_unconditionally_sealed();
+                }
+                flags
+            });
+        }
 
         let target_features = crate_
             .target
@@ -666,85 +767,23 @@ impl<'a> IndexedCrate<'a> {
             .map(|feat| (feat.name.as_str(), feat))
             .collect();
 
-        let mut value = Self {
+        Self {
             inner: crate_,
-            visibility_tracker: VisibilityTracker::from_crate(crate_, stability_policy),
+            visibility_tracker,
             stability_policy,
             manually_inlined_builtin_traits,
             sized_trait,
-            flags: None,
-            imports_index: None,
-            impl_method_index: None,
+            flags,
+            imports_index,
+            impl_method_index,
             impl_owner_index,
-            fn_owner_index: None,
-            export_name_index: None,
-            variant_name_index: None,
+            fn_owner_index,
+            export_name_index,
+            variant_name_index,
             variant_owner_index,
             target_features,
             pub_item_kind_index,
-        };
-
-        debug_assert!(
-            !value.manually_inlined_builtin_traits.is_empty(),
-            "failed to find any traits to manually inline",
-        );
-
-        // Build the imports index
-        //
-        // This is inlined because we need access to `value`, but `value` is not a valid
-        // `IndexedCrate` yet. Do not extract into a separate function.
-        #[cfg(feature = "rayon")]
-        let iter = crate_.index.par_iter();
-        #[cfg(not(feature = "rayon"))]
-        let iter = crate_.index.iter();
-
-        let imports_index = iter
-            .filter_map(|(_id, item)| {
-                if !supported_item_kind(item) {
-                    return None;
-                }
-                let importable_paths = value.publicly_importable_names(&item.id);
-
-                #[cfg(feature = "rayon")]
-                let iter = importable_paths.into_par_iter();
-                #[cfg(not(feature = "rayon"))]
-                let iter = importable_paths.into_iter();
-
-                Some(iter.map(move |importable_path| {
-                    (importable_path.path, (item, importable_path.modifiers))
-                }))
-            })
-            .flatten()
-            .collect::<MapList<_, _>>()
-            .into_inner();
-        let mut flags = build_flags_index(
-            &crate_.index,
-            &crate_.paths,
-            &imports_index,
-            value.stability_policy,
-        );
-
-        // Supply sealing metadata for built-in traits whose definitions are absent.
-        // Full definitions, including compiler-provided size traits, were analyzed above.
-        for id in value.manually_inlined_builtin_traits.keys() {
-            flags.entry(*id).or_insert_with(|| {
-                let mut flags = ItemFlag::default();
-                if *id == value.sized_trait {
-                    flags.set_unconditionally_sealed();
-                }
-                flags
-            });
         }
-        value.flags = Some(flags);
-        value.imports_index = Some(imports_index);
-
-        value.impl_method_index =
-            Some(build_impl_index(&crate_.index, value.stability_policy).into_inner());
-        value.fn_owner_index = Some(fn_owner_index);
-        value.export_name_index = Some(build_export_name_index(&crate_.index));
-        value.variant_name_index = Some(variant_name_index);
-
-        value
     }
 
     /// Return all the paths with which the given item can be imported from this crate.
@@ -852,10 +891,7 @@ impl<'a> IndexedCrate<'a> {
     /// If the provided `Id` is not a trait, the result is sound but not specified.
     /// It could be any return value or a panic, but not undefined behavior.
     pub fn is_trait_sealed(&self, id: &'a Id) -> bool {
-        self.flags
-            .as_ref()
-            .expect("flags index was never constructed")[id]
-            .is_unconditionally_sealed()
+        self.flags[id].is_unconditionally_sealed()
     }
 
     /// Report whether our analysis indicates the trait cannot be implemented within public API.
@@ -880,11 +916,7 @@ impl<'a> IndexedCrate<'a> {
     /// If the provided `Id` is not a trait, the result is sound but not specified.
     /// It could be any return value or a panic, but not undefined behavior.
     pub fn is_trait_public_api_sealed(&self, id: &'a Id) -> bool {
-        !self
-            .flags
-            .as_ref()
-            .expect("flags index was never constructed")[id]
-            .is_pub_api_implementable()
+        !self.flags[id].is_pub_api_implementable()
     }
 }
 
@@ -1662,11 +1694,7 @@ mod tests {
                     .public_api_eligible(&rustdoc.index[item_id])
             );
 
-            let flags = package_index
-                .own_crate
-                .flags
-                .as_ref()
-                .expect("flags index should exist");
+            let flags = &package_index.own_crate.flags;
             assert!(flags[item_id].is_reachable());
             assert!(!flags[item_id].is_pub_reachable());
             assert!(flags[item_id].is_non_pub_api_reachable());
@@ -4190,10 +4218,7 @@ expected exactly one importable path for `Foo` items in this crate but got: {act
                 .exactly_one()
                 .expect("more than one provided method");
 
-            let impl_index = indexed_crate
-                .impl_method_index
-                .as_ref()
-                .expect("no impl index was built");
+            let impl_index = &indexed_crate.impl_method_index;
             let method_entries = impl_index
                 .get(&ImplEntry::new(&impl_owner.id, "method"))
                 .expect("no method entries found");
@@ -4222,10 +4247,7 @@ expected exactly one importable path for `Foo` items in this crate but got: {act
                 .exactly_one()
                 .expect("failed to find exactly one SameNameExample item");
 
-            let impl_index = indexed_crate
-                .impl_method_index
-                .as_ref()
-                .expect("no impl index was built");
+            let impl_index = &indexed_crate.impl_method_index;
             let method_entries = impl_index
                 .get(&ImplEntry::new(&impl_owner.id, "method"))
                 .expect("no method entries found");
