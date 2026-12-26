@@ -353,12 +353,7 @@ fn resolve_items_by_importable_path_field_value<'a>(
         .iter()
         .map(|x| x.as_str().unwrap())
         .collect();
-    if let Some(items) = crate_vertex
-        .imports_index
-        .as_ref()
-        .expect("crate's imports_index was never constructed")
-        .get(path_components.as_slice())
-    {
+    if let Some(items) = crate_vertex.imports_index.get(path_components.as_slice()) {
         let base_iter = items.iter().map(|(item, _)| item).copied();
         if let Some(destination_type) = destination_type {
             match destination_type {
@@ -497,8 +492,6 @@ fn resolve_function_by_export_name_field_value<'a>(
     match export_name {
         FieldValue::String(export_name) => crate_vertex
             .export_name_index
-            .as_ref()
-            .expect("export name index was never built")
             .get(export_name.as_ref())
             .map(|item| origin.make_item_vertex(item)),
         _ => None,
@@ -529,12 +522,7 @@ fn resolve_items_slow_path<'a>(
             // If we are to return this item, then either the item isn't a function at all,
             // or it's a top-level function (i.e. has no owner listed in the index).
             !matches!(item.inner, rustdoc_types::ItemEnum::Function(..))
-                || crate_vertex
-                    .fn_owner_index
-                    .as_ref()
-                    .expect("no fn_owner_index defined")
-                    .get(&item.id)
-                    .is_none()
+                || !crate_vertex.fn_owner_index.contains_key(&item.id)
         });
 
     resolve_item_vertices(crate_vertex, origin, items)

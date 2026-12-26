@@ -63,10 +63,7 @@ fn resolve_method_from_candidate_value<'a>(
     let origin = vertex.origin;
     let indexed_crate = &adapter.crate_at_origin(origin).own_crate;
     let item_index = &indexed_crate.inner.index;
-    let impl_index = indexed_crate
-        .impl_method_index
-        .as_ref()
-        .expect("no impl index provided");
+    let impl_index = &indexed_crate.impl_method_index;
 
     let impl_item = vertex.as_item().expect("not an Impl item");
     let impl_id = &impl_item.id;
