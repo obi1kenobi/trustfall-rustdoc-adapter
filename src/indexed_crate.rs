@@ -265,10 +265,6 @@ pub struct IndexedCrate<'a> {
     /// so either owner yields the same methods for that impl.
     pub(crate) impl_owner_index: HashMap<Id, Id>,
 
-    /// index: method ("owned function") `Id` -> the struct/enum/union/trait that defines it;
-    /// functions at top level will not have an index entry here
-    pub(crate) fn_owner_index: HashMap<Id, &'a Item>,
-
     /// index: function export name (`#[no_mangle]` or `#[export_name = "..."]` attribute)
     /// -> function item with that export name; exported symbol names must be unique.
     pub(crate) export_name_index: HashMap<&'a str, &'a Item>,
@@ -281,6 +277,9 @@ pub struct IndexedCrate<'a> {
 
     /// index: variant id -> owning enum, index of variant inside enum.
     pub(crate) variant_owner_index: HashMap<Id, (&'a Item, usize)>,
+
+    /// Functions declared in traits or in impls of structs, enums, or unions.
+    pub(crate) owned_function_ids: HashSet<Id>,
 
     /// Trait items defined in external crates are not present in the `inner: &Crate` field,
     /// even if they are implemented by a type in that crate. This also includes
@@ -338,7 +337,7 @@ impl<'a> PubItemKindIndex<'a> {
         }
     }
 
-    fn from_crate(crate_: &'a Crate, fn_owner_index: &HashMap<Id, &'a Item>) -> Self {
+    fn from_crate(crate_: &'a Crate, owned_function_ids: &HashSet<Id>) -> Self {
         // Parallelizing this pass over items is slower than a sequential fold.
         // See https://github.com/obi1kenobi/trustfall-rustdoc-adapter/pull/902#issuecomment-3054606032
         // for a comparison of the runtimes.
@@ -361,7 +360,7 @@ impl<'a> PubItemKindIndex<'a> {
                         acc.enums.insert(item.id, item);
                     }
                     rustdoc_types::ItemEnum::Function { .. }
-                        if !fn_owner_index.contains_key(&item.id) =>
+                        if !owned_function_ids.contains(&item.id) =>
                     {
                         // This is a free function.
                         acc.free_functions.insert(item.id, item);
@@ -485,133 +484,99 @@ impl<K: std::cmp::Eq + std::hash::Hash, V> MapList<K, V> {
     }
 }
 
+fn listed_impls(owner: &Item) -> &[Id] {
+    match &owner.inner {
+        ItemEnum::Struct(s) => &s.impls,
+        ItemEnum::Enum(e) => &e.impls,
+        ItemEnum::Union(u) => &u.impls,
+        _ => &[],
+    }
+}
+
 /// Build the impl index
-///
-/// When compiled using the `rayon` feature, build it in parallel. Specifically, this paralelizes
-/// the work of gathering all of the impls for the items in the index.
-fn build_impl_method_index(
-    index: &HashMap<Id, Item>,
+fn build_impl_method_index<'a>(
+    index: &'a HashMap<Id, Item>,
     stability_policy: PublicApiStabilityPolicy,
-) -> HashMap<ImplEntry<'_>, Vec<(&Item, &Item)>> {
-    #[cfg(feature = "rayon")]
-    let iter = index.par_iter();
-    #[cfg(not(feature = "rayon"))]
-    let iter = index.iter();
-    iter.filter_map(|(id, item)| {
-        let impls = match &item.inner {
-            rustdoc_types::ItemEnum::Struct(s) => s.impls.as_slice(),
-            rustdoc_types::ItemEnum::Enum(e) => e.impls.as_slice(),
-            rustdoc_types::ItemEnum::Union(u) => u.impls.as_slice(),
-            _ => return None,
-        };
+) -> HashMap<ImplEntry<'a>, Vec<(&'a Item, &'a Item)>> {
+    let methods = |(id, item): (&'a Id, &'a Item)| {
+        listed_impls(item)
+            .iter()
+            .filter_map(|impl_id| index.get(impl_id))
+            .flat_map(move |impl_item| {
+                let impl_inner = match &impl_item.inner {
+                    ItemEnum::Impl(impl_inner) => impl_inner,
+                    _ => unreachable!("expected impl but got another item type: {impl_item:?}"),
+                };
 
-        #[cfg(feature = "rayon")]
-        let iter = impls.par_iter();
-        #[cfg(not(feature = "rayon"))]
-        let iter = impls.iter();
-
-        Some((id, iter.filter_map(|impl_id| index.get(impl_id))))
-    })
-    .flat_map(|(id, impl_items)| {
-        impl_items.flat_map(move |impl_item| {
-            let impl_inner = match &impl_item.inner {
-                rustdoc_types::ItemEnum::Impl(impl_inner) => impl_inner,
-                _ => unreachable!("expected impl but got another item type: {impl_item:?}"),
-            };
-
-            #[cfg(feature = "rayon")]
-            let impl_items = impl_inner.items.par_iter();
-            #[cfg(not(feature = "rayon"))]
-            let impl_items = impl_inner.items.iter();
-
-            let impl_entries = impl_items.filter_map(move |item_id| {
-                let item = index.get(item_id)?;
-                let item_name = item.name.as_deref()?;
-
-                // The `impl_index` contains only methods, discard other item types.
-                if matches!(item.inner, rustdoc_types::ItemEnum::Function { .. }) {
-                    Some((ImplEntry::new(id, item_name), (impl_item, item)))
-                } else {
-                    None
-                }
-            });
-
-            #[cfg(feature = "rayon")]
-            let impl_items = impl_inner.items.par_iter();
-            #[cfg(not(feature = "rayon"))]
-            let impl_items = impl_inner.items.iter();
-
-            let impl_item_names: HashSet<_> = impl_items
-                .filter_map(move |item_id| {
+                let impl_entries = impl_inner.items.iter().filter_map(move |item_id| {
                     let item = index.get(item_id)?;
                     let item_name = item.name.as_deref()?;
 
-                    if matches!(item.inner, rustdoc_types::ItemEnum::Function { .. }) {
-                        Some(item_name)
+                    // The `impl_index` contains only methods, discard other item types.
+                    if matches!(item.inner, ItemEnum::Function(..)) {
+                        Some((ImplEntry::new(id, item_name), (impl_item, item)))
                     } else {
                         None
                     }
-                })
-                .collect();
-
-            let trait_provided_methods: HashSet<_> = impl_inner
-                .provided_trait_methods
-                .iter()
-                .map(|x| x.as_str())
-                .collect();
-
-            let trait_items = impl_inner
-                .trait_
-                .as_ref()
-                .and_then(|trait_path| index.get(&trait_path.id))
-                .map(move |trait_item| {
-                    if let rustdoc_types::ItemEnum::Trait(trait_item) = &trait_item.inner {
-                        trait_item.items.as_slice()
-                    } else {
-                        &[]
-                    }
-                })
-                .unwrap_or(&[]);
-
-            #[cfg(feature = "rayon")]
-            let trait_items = trait_items.par_iter();
-            #[cfg(not(feature = "rayon"))]
-            let trait_items = trait_items.iter();
-
-            let trait_provided_items = trait_items
-                .filter_map(|id| index.get(id))
-                .filter(move |item| {
-                    let rustdoc_types::ItemEnum::Function(function) = &item.inner else {
-                        return false;
-                    };
-
-                    item.name
-                        .as_deref()
-                        .map(|name| {
-                            trait_provided_methods.contains(name)
-                                && !impl_item_names.contains(name)
-                                && stability_policy.effective_function_has_body(function)
-                        })
-                        .unwrap_or_default()
-                })
-                .map(move |provided_item| {
-                    (
-                        ImplEntry::new(
-                            id,
-                            provided_item
-                                .name
-                                .as_deref()
-                                .expect("item should have had a name"),
-                        ),
-                        (impl_item, provided_item),
-                    )
                 });
 
-            impl_entries.chain(trait_provided_items)
-        })
-    })
-    .collect::<MapList<_, _>>()
-    .into_inner()
+                let trait_items = impl_inner
+                    .trait_
+                    .as_ref()
+                    .filter(|_| !impl_inner.provided_trait_methods.is_empty())
+                    .and_then(|path| index.get(&path.id))
+                    .and_then(|item| match &item.inner {
+                        ItemEnum::Trait(t) => Some(&t.items),
+                        _ => None,
+                    });
+
+                let trait_provided_items = trait_items
+                    .map(|items| {
+                        let mut provided: HashSet<_> = impl_inner
+                            .provided_trait_methods
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+
+                        // Rustdoc can include overridden methods in `provided_trait_methods`.
+                        // Only explicit methods override defaults. An associated type
+                        // can share a method's name.
+                        for (key, _) in impl_entries.clone() {
+                            provided.remove(key.item_name());
+                        }
+
+                        items.iter().filter_map(move |item_id| {
+                            let item = index.get(item_id)?;
+                            let ItemEnum::Function(function) = &item.inner else {
+                                return None;
+                            };
+                            let name = item.name.as_deref()?;
+                            (provided.contains(name)
+                                && stability_policy.effective_function_has_body(function))
+                            .then(|| (ImplEntry::new(id, name), (impl_item, item)))
+                        })
+                    })
+                    .into_iter()
+                    .flatten();
+
+                impl_entries.chain(trait_provided_items)
+            })
+    };
+
+    // Most impls have few methods, so split the work across owners.
+    // Collect batches to build one map without repeatedly rehashing entries
+    // as partial maps merge.
+    #[cfg(feature = "rayon")]
+    let entries = index
+        .par_iter()
+        .flat_map_iter(methods)
+        .collect_vec_list()
+        .into_iter()
+        .flatten();
+    #[cfg(not(feature = "rayon"))]
+    let entries = index.iter().flat_map(methods);
+
+    entries.collect::<MapList<_, _>>().into_inner()
 }
 
 #[cfg(not(feature = "rayon"))]
@@ -651,24 +616,15 @@ fn build_imports_index<'a>(
     .into_inner()
 }
 
-fn build_impl_owner_index<'a>(index: &'a HashMap<Id, Item>) -> HashMap<Id, Id> {
-    let impl_owners = |owner: &'a Item| {
-        let impls = match &owner.inner {
-            rustdoc_types::ItemEnum::Struct(s) => s.impls.as_slice(),
-            rustdoc_types::ItemEnum::Enum(e) => e.impls.as_slice(),
-            rustdoc_types::ItemEnum::Union(u) => u.impls.as_slice(),
-            _ => &[],
-        };
-        impls.iter().map(move |&impl_id| (impl_id, owner.id))
-    };
-
-    #[cfg(feature = "rayon")]
-    return index
-        .par_iter()
-        .flat_map_iter(|(_, owner)| impl_owners(owner))
-        .collect();
-    #[cfg(not(feature = "rayon"))]
-    return index.values().flat_map(impl_owners).collect();
+fn build_impl_owner_index(index: &HashMap<Id, Item>) -> HashMap<Id, Id> {
+    index
+        .values()
+        .flat_map(|owner| {
+            listed_impls(owner)
+                .iter()
+                .map(move |&impl_id| (impl_id, owner.id))
+        })
+        .collect()
 }
 
 impl<'a> IndexedCrate<'a> {
@@ -701,20 +657,17 @@ impl<'a> IndexedCrate<'a> {
         };
 
         let build_item_kinds = || {
-            let fn_owner_index = build_fn_owner_index(&crate_.index);
-            let pub_item_kind_index = PubItemKindIndex::from_crate(crate_, &fn_owner_index);
-            (fn_owner_index, pub_item_kind_index)
+            let owned_function_ids = build_owned_function_ids(&crate_.index);
+            let pub_item_kind_index = PubItemKindIndex::from_crate(crate_, &owned_function_ids);
+            (owned_function_ids, pub_item_kind_index)
         };
 
         let build_variants = || {
             let variant_name_index = build_variant_name_index(&crate_.index);
 
-            #[cfg(feature = "rayon")]
-            let iter = variant_name_index.par_iter();
-            #[cfg(not(feature = "rayon"))]
-            let iter = variant_name_index.iter();
-
-            let variant_owner_index = iter
+            // Parallelizing here didn't seem to improve performance.
+            let variant_owner_index = variant_name_index
+                .iter()
                 .map(|((enum_id, _), (variant, index))| {
                     (variant.id, (&crate_.index[enum_id], *index))
                 })
@@ -722,6 +675,10 @@ impl<'a> IndexedCrate<'a> {
             (variant_name_index, variant_owner_index)
         };
 
+        // Run inexpensive scans sequentially alongside other index builders.
+        // `rayon`'s `HashMap::par_iter()` first collects references into a vector.
+        // Parallelizing these scans showed no measurable improvement in end-to-end
+        // `cargo-semver-checks` runtime on `aws-sdk-ec2`.
         let build_items = || join(build_item_kinds, build_variants);
         let build_impls = || {
             join(
@@ -742,7 +699,7 @@ impl<'a> IndexedCrate<'a> {
         );
         let (visibility_tracker, imports_index, mut flags) = api;
         let (item_kinds, variants) = items;
-        let (fn_owner_index, pub_item_kind_index) = item_kinds;
+        let (owned_function_ids, pub_item_kind_index) = item_kinds;
         let (variant_name_index, variant_owner_index) = variants;
         let (impl_owner_index, impl_method_index) = impls;
         let ((manually_inlined_builtin_traits, sized_trait), export_name_index) =
@@ -777,7 +734,7 @@ impl<'a> IndexedCrate<'a> {
             imports_index,
             impl_method_index,
             impl_owner_index,
-            fn_owner_index,
+            owned_function_ids,
             export_name_index,
             variant_name_index,
             variant_owner_index,
@@ -920,159 +877,88 @@ impl<'a> IndexedCrate<'a> {
     }
 }
 
-fn build_fn_owner_index(index: &HashMap<Id, Item>) -> HashMap<Id, &Item> {
-    #[cfg(feature = "rayon")]
-    let iter = index.par_iter().map(|(_, value)| value);
-    #[cfg(not(feature = "rayon"))]
-    let iter = index.values();
+fn build_owned_function_ids<'a>(index: &'a HashMap<Id, Item>) -> HashSet<Id> {
+    let functions = |owner: &'a Item| {
+        let trait_items = match &owner.inner {
+            ItemEnum::Trait(t) => t.items.as_slice(),
+            _ => &[],
+        };
 
-    iter.flat_map(|owner_item| {
-        if let rustdoc_types::ItemEnum::Trait(value) = &owner_item.inner {
-            #[cfg(feature = "rayon")]
-            let trait_items = value.items.par_iter();
-            #[cfg(not(feature = "rayon"))]
-            let trait_items = value.items.iter();
-
-            let output = trait_items
-                // Try to resolve each trait item ID to an item in the index.
-                // In principle, this *should* always find a match, but we don't want to crash
-                // if rustdoc happens to omit an item due to a bug.
-                .filter_map(|id| index.get(id))
-                // Only keep the functions inside.
-                .filter_map(move |inner_item| match &inner_item.inner {
-                    rustdoc_types::ItemEnum::Function(..) => Some((inner_item.id, owner_item)),
-                    _ => None,
-                });
-
-            #[cfg(feature = "rayon")]
-            let return_value = rayon::iter::Either::Left(output);
-            #[cfg(not(feature = "rayon"))]
-            let return_value: Box<dyn Iterator<Item = (Id, &Item)>> = Box::new(output);
-
-            return_value
-        } else {
-            let impls = match &owner_item.inner {
-                rustdoc_types::ItemEnum::Union(value) => value.impls.as_slice(),
-                rustdoc_types::ItemEnum::Struct(value) => value.impls.as_slice(),
-                rustdoc_types::ItemEnum::Enum(value) => value.impls.as_slice(),
+        // Resolve the impl block, if we can find it in the index.
+        // In principle, this *should* always find a match, but we don't want to crash
+        // if rustdoc happens to omit an item due to a bug.
+        let impl_items = listed_impls(owner)
+            .iter()
+            .filter_map(|id| index.get(id))
+            // Get the IDs of the items inside it.
+            .flat_map(|item| match &item.inner {
+                ItemEnum::Impl(impl_) => impl_.items.as_slice(),
                 _ => &[],
-            };
-
-            #[cfg(feature = "rayon")]
-            let impl_iter = impls.par_iter();
-            #[cfg(not(feature = "rayon"))]
-            let impl_iter = impls.iter();
-
-            // Resolve the impl block, if we can find it in the index.
+            });
+        trait_items
+            .iter()
+            .chain(impl_items)
+            // Resolve each item, if we can find it in the index.
             // In principle, this *should* always find a match, but we don't want to crash
             // if rustdoc happens to omit an item due to a bug.
-            let output = impl_iter
-                .filter_map(|id| index.get(id))
-                // Get the IDs of the items inside it.
-                .flat_map(|impl_item| match &impl_item.inner {
-                    rustdoc_types::ItemEnum::Impl(contents) => contents.items.as_slice(),
-                    _ => &[],
-                })
-                // Resolve each item, if we can find it in the index.
-                // In principle, this *should* always find a match, but we don't want to crash
-                // if rustdoc happens to omit an item due to a bug.
-                .filter_map(|id| index.get(id))
-                // Only keep the functions inside.
-                .filter_map(move |item| match &item.inner {
-                    rustdoc_types::ItemEnum::Function(..) => Some((item.id, owner_item)),
-                    _ => None,
-                });
+            .filter_map(|id| index.get(id))
+            // Only keep the functions inside.
+            .filter(|item| matches!(item.inner, ItemEnum::Function(..)))
+            .map(|item| item.id)
+    };
 
-            #[cfg(feature = "rayon")]
-            let return_value = rayon::iter::Either::Right(output);
-            #[cfg(not(feature = "rayon"))]
-            let return_value: Box<dyn Iterator<Item = (Id, &Item)>> = Box::new(output);
-
-            return_value
-        }
-    })
-    .collect()
+    #[cfg(feature = "rayon")]
+    return index
+        .par_iter()
+        .flat_map_iter(|(_, owner)| functions(owner))
+        .collect();
+    #[cfg(not(feature = "rayon"))]
+    return index.values().flat_map(functions).collect();
 }
 
 fn build_export_name_index(index: &HashMap<Id, Item>) -> HashMap<&str, &Item> {
-    #[cfg(feature = "rayon")]
-    let iter = index.par_iter().map(|(_, value)| value);
-    #[cfg(not(feature = "rayon"))]
-    let iter = index.values();
+    index
+        .values()
+        .filter_map(|item| {
+            if !matches!(
+                item.inner,
+                rustdoc_types::ItemEnum::Function(..) | rustdoc_types::ItemEnum::Static(..)
+            ) {
+                return None;
+            }
 
-    iter.filter_map(|item| {
-        if !matches!(
-            item.inner,
-            rustdoc_types::ItemEnum::Function(..) | rustdoc_types::ItemEnum::Static(..)
-        ) {
-            return None;
-        }
-
-        crate::exported_name::item_export_name(item).map(move |name| (name, item))
-    })
-    .collect()
+            crate::exported_name::item_export_name(item).map(move |name| (name, item))
+        })
+        .collect()
 }
 
 fn build_variant_name_index(item_index: &HashMap<Id, Item>) -> HashMap<(Id, &str), (&Item, usize)> {
-    #[cfg(feature = "rayon")]
-    let iter = item_index.par_iter().map(|(_, value)| value);
-    #[cfg(not(feature = "rayon"))]
-    let iter = item_index.values();
-
-    let intermediate_iter = iter.filter_map(|item| match &item.inner {
-        rustdoc_types::ItemEnum::Enum(e) => Some((item.id, e)),
-        _ => None,
-    });
-
-    #[cfg(feature = "rayon")]
-    return intermediate_iter
-        .flat_map_iter(|(enum_id, enum_item)| {
-            // Since the variant index order needs to be deterministic, we don't
-            // iterate over variants in parallel.
-            let base_iter = enum_item.variants.iter();
-
-            // Since bugs in rustdoc sometimes result in dangling ids, we filter out any
-            // variants that are not part of the item index.
-            base_iter
-                .copied()
-                .filter_map(|variant_id| item_index.get(&variant_id))
-                .enumerate()
-                .map(move |(variant_index, variant_item)| {
-                    let variant_name = variant_item
-                        .name
-                        .as_ref()
-                        .expect("Variant should have a name.")
-                        .as_str();
-
-                    ((enum_id, variant_name), (variant_item, variant_index))
-                })
+    item_index
+        .values()
+        .filter_map(|item| match &item.inner {
+            rustdoc_types::ItemEnum::Enum(e) => Some((item.id, e)),
+            _ => None,
         })
-        .collect();
-
-    #[cfg(not(feature = "rayon"))]
-    return intermediate_iter
         .flat_map(|(enum_id, enum_item)| {
             // Since the variant index order needs to be deterministic, we don't
             // iterate over variants in parallel.
-            let base_iter = enum_item.variants.iter();
-
-            // Since bugs in rustdoc sometimes result in dangling ids, we filter out any
-            // variants that are not part of the item index.
-            base_iter
-                .copied()
-                .filter_map(|variant_id| item_index.get(&variant_id))
+            enum_item
+                .variants
+                .iter()
+                // Since bugs in rustdoc sometimes result in dangling ids, we filter out any
+                // variants that are not part of the item index.
+                .filter_map(|id| item_index.get(id))
                 .enumerate()
                 .map(move |(variant_index, variant_item)| {
                     let variant_name = variant_item
                         .name
-                        .as_ref()
-                        .expect("Variant should have a name.")
-                        .as_str();
+                        .as_deref()
+                        .expect("variant should have a name");
 
                     ((enum_id, variant_name), (variant_item, variant_index))
                 })
         })
-        .collect();
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1160,7 +1046,6 @@ impl<'a> ImplEntry<'a> {
         self.data.0
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn item_name(&self) -> &'a str {
         self.data.1
@@ -1536,15 +1421,9 @@ fn new_trait(manual_trait_item: &ManualTraitItem, id: Id, crate_id: u32) -> Item
 }
 
 fn create_manually_inlined_builtin_traits(crate_: &Crate) -> (HashMap<Id, Item>, Id) {
-    let paths = &crate_.paths;
-
-    // `paths` may have thousands of items.
-    #[cfg(feature = "rayon")]
-    let iter = paths.par_iter();
-    #[cfg(not(feature = "rayon"))]
-    let iter = paths.iter();
-
-    let manually_inlined_builtin_traits: HashMap<Id, Item> = iter
+    let manually_inlined_builtin_traits: HashMap<Id, Item> = crate_
+        .paths
+        .iter()
         .filter_map(|(id, entry)| {
             ManualTraitItem::from_summary(entry)
                 .map(|manual| (*id, new_trait(manual, *id, entry.crate_id)))
