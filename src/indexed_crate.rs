@@ -12,7 +12,8 @@ use crate::hashtables::HashMapExt as _;
 use crate::{
     adapter::supported_item_kind,
     hashtables::{HashMap, HashSet, IndexMap},
-    item_flags::{ItemFlag, compute_reachability_and_sealing, initialize_flags},
+    item_flags::{ItemFlag, initialize_flags, visit_reachability},
+    sealed_trait,
     stability::PublicApiStabilityPolicy,
     type_privacy::TypePrivacy,
     visibility_tracker::VisibilityTracker,
@@ -241,7 +242,7 @@ pub struct IndexedCrate<'a> {
     pub(crate) stability_policy: PublicApiStabilityPolicy,
 
     /// index: importable name (in any namespace) -> list of items under that name
-    pub(crate) imports_index: HashMap<Path<'a>, Vec<(&'a Item, Modifiers)>>,
+    pub(crate) imports_index: HashMap<Path<'a>, Vec<&'a Item>>,
 
     /// index: item ID -> bit flags recording yes-no indicators for various item states
     ///
@@ -389,99 +390,23 @@ impl<'a> PubItemKindIndex<'a> {
     }
 }
 
-/// Map a Key to a List (Vec) of values
-///
-/// It also has some nice operations for pushing a value to the list, or extending the list with
-/// many values.
-struct MapList<K, V>(HashMap<K, Vec<V>>);
-
-#[cfg(feature = "rayon")]
-impl<K: std::cmp::Eq + std::hash::Hash + Send, V: Send> FromParallelIterator<(K, V)>
-    for MapList<K, V>
-{
-    #[inline]
-    fn from_par_iter<I>(par_iter: I) -> Self
-    where
-        I: IntoParallelIterator<Item = (K, V)>,
-    {
-        par_iter
-            .into_par_iter()
-            .fold(Self::new, |mut map, (key, value)| {
-                map.insert(key, value);
-                map
-            })
-            // Reduce left is faster than reduce right (about 19% less time in our benchmarks)
-            .reduce(Self::new, |mut l, r| {
-                l.merge(r);
-                l
-            })
-    }
-}
-
-impl<K: std::cmp::Eq + std::hash::Hash, V> FromIterator<(K, V)> for MapList<K, V> {
-    #[inline]
-    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        // We could use Iterator::size_hint here to preallocate some space, but I couldn't measure
-        // a perf inprovement from that.
-        let mut map = Self::new();
-        for (key, value) in iter {
-            map.insert(key, value);
-        }
-        map
-    }
-}
-
-impl<K: std::cmp::Eq + std::hash::Hash, V> Extend<(K, V)> for MapList<K, V> {
-    #[inline]
-    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
-        // We could use Iterator::size_hint here to reserve some space, but I measured a 2%-3%
-        // regression when doing that.
-        for (key, value) in iter.into_iter() {
-            self.insert(key, value);
-        }
-    }
-}
-
-impl<K: std::cmp::Eq + std::hash::Hash, V> MapList<K, V> {
-    #[inline]
-    pub fn new() -> Self {
-        Self(HashMap::default())
-    }
-
-    #[inline]
-    pub fn into_inner(self) -> HashMap<K, Vec<V>> {
-        self.0
-    }
-
-    #[inline]
-    pub fn insert(&mut self, key: K, value: V) {
-        match self.0.entry(key) {
+fn group_by_key<K: Eq + std::hash::Hash, V>(
+    entries: impl Iterator<Item = (K, V)>,
+) -> HashMap<K, Vec<V>> {
+    // We could use Iterator::size_hint here to preallocate some space, but we couldn't measure
+    // a perf inprovement from that.
+    let mut grouped: HashMap<K, Vec<V>> = HashMap::default();
+    for (key, value) in entries {
+        match grouped.entry(key) {
             Entry::Occupied(mut entry) => entry.get_mut().push(value),
             Entry::Vacant(entry) => {
+                // Pushing onto an empty `Vec` allocates space for multiple elements.
+                // Use `vec![value]` to avoid wasting memory on keys with only one value.
                 entry.insert(vec![value]);
             }
         }
     }
-
-    #[inline]
-    #[cfg(feature = "rayon")]
-    pub fn insert_many(&mut self, key: K, mut value: Vec<V>) {
-        match self.0.entry(key) {
-            Entry::Occupied(mut entry) => entry.get_mut().append(&mut value),
-            Entry::Vacant(entry) => {
-                entry.insert(value);
-            }
-        }
-    }
-
-    #[inline]
-    #[cfg(feature = "rayon")]
-    pub fn merge(&mut self, other: Self) {
-        self.0.reserve(other.0.len());
-        for (key, value) in other.0 {
-            self.insert_many(key, value);
-        }
-    }
+    grouped
 }
 
 fn listed_impls(owner: &Item) -> &[Id] {
@@ -576,7 +501,7 @@ fn build_impl_method_index<'a>(
     #[cfg(not(feature = "rayon"))]
     let entries = index.iter().flat_map(methods);
 
-    entries.collect::<MapList<_, _>>().into_inner()
+    group_by_key(entries)
 }
 
 #[cfg(not(feature = "rayon"))]
@@ -585,35 +510,92 @@ fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
     (left(), right())
 }
 
-fn build_imports_index<'a>(
+/// `tracker` must be built from `crate_` with `stability_policy` so that
+/// import paths and child items follow the same stability rules.
+///
+/// `flags` must come from [`initialize_flags`] for this crate so that
+/// sealing analysis can recognize compiler-provided size traits.
+fn build_imports_and_flags<'a>(
     crate_: &'a Crate,
-    visibility_tracker: &VisibilityTracker<'a>,
-) -> HashMap<Path<'a>, Vec<(&'a Item, Modifiers)>> {
-    #[cfg(feature = "rayon")]
-    let iter = crate_.index.par_iter();
-    #[cfg(not(feature = "rayon"))]
-    let iter = crate_.index.iter();
-
-    iter.filter_map(|(id, item)| {
+    tracker: &VisibilityTracker<'a>,
+    flags: &mut HashMap<Id, ItemFlag>,
+    stability_policy: PublicApiStabilityPolicy,
+) -> HashMap<Path<'a>, Vec<&'a Item>> {
+    let resolve = |(id, item): (&Id, &'a Item)| {
         if !supported_item_kind(item) {
             return None;
         }
-        let importable_paths = visibility_tracker.collect_publicly_importable_names(id.0);
+        let paths = tracker.collect_publicly_importable_names(id.0);
+        // Structs, enums, unions and traits need an import path to be reachable.
+        // Visiting those owners also covers children with no paths of their own.
+        (!paths.is_empty()).then_some((item, paths))
+    };
 
-        #[cfg(feature = "rayon")]
-        let iter = importable_paths.into_par_iter();
-        #[cfg(not(feature = "rayon"))]
-        let iter = importable_paths.into_iter();
+    #[cfg(feature = "rayon")]
+    {
+        // Workers can reach the same impl or method through different owners.
+        // Buffer their contributions so we can combine them without locking `flags`.
+        let (imports, updates): (Vec<_>, Vec<_>) = crate_
+            .index
+            .par_iter()
+            .filter_map(resolve)
+            .fold(
+                || (Vec::new(), Vec::new()),
+                |(mut imports, mut updates), (item, paths)| {
+                    visit_reachability(
+                        &crate_.index,
+                        item,
+                        &paths,
+                        stability_policy,
+                        &mut |id, reachability| updates.push((id, reachability)),
+                    );
+                    imports.extend(paths.into_iter().map(|p| (p.path, item)));
+                    (imports, updates)
+                },
+            )
+            .unzip();
 
-        Some(
-            iter.map(move |importable_path| {
-                (importable_path.path, (item, importable_path.modifiers))
-            }),
-        )
-    })
-    .flatten()
-    .collect::<MapList<_, _>>()
-    .into_inner()
+        let (imports, ()) = join(
+            || group_by_key(imports.into_iter().flatten()),
+            || {
+                // A required method can mention a type processed by another worker.
+                // Apply every update before checking trait sealing.
+                for (id, reachability) in updates.into_iter().flatten() {
+                    flags
+                        .get_mut(&id)
+                        .expect("missing flag for item")
+                        .record_reachability(reachability);
+                }
+                sealed_trait::compute_trait_flags(&crate_.index, flags, stability_policy);
+            },
+        );
+        imports
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let imports = crate_
+            .index
+            .iter()
+            .filter_map(resolve)
+            .flat_map(|(item, paths)| {
+                visit_reachability(
+                    &crate_.index,
+                    item,
+                    &paths,
+                    stability_policy,
+                    &mut |id, reachability| {
+                        flags
+                            .get_mut(&id)
+                            .expect("missing flag for item")
+                            .record_reachability(reachability);
+                    },
+                );
+                paths.into_iter().map(move |p| (p.path, item))
+            });
+        let imports = group_by_key(imports);
+        sealed_trait::compute_trait_flags(&crate_.index, flags, stability_policy);
+        imports
+    }
 }
 
 fn build_impl_owner_index(index: &HashMap<Id, Item>) -> HashMap<Id, Id> {
@@ -639,20 +621,12 @@ impl<'a> IndexedCrate<'a> {
         let build_public_api = || {
             // Flag initialization needs only rustdoc's items and canonical paths.
             // Reachability depends on resolved import paths, and sealing depends on reachability.
-            let ((visibility_tracker, imports_index), initial_flags) = join(
-                || {
-                    let tracker = VisibilityTracker::from_crate(crate_, stability_policy);
-                    let imports = build_imports_index(crate_, &tracker);
-                    (tracker, imports)
-                },
+            let (visibility_tracker, mut flags) = join(
+                || VisibilityTracker::from_crate(crate_, stability_policy),
                 || initialize_flags(&crate_.index, &crate_.paths),
             );
-            let flags = compute_reachability_and_sealing(
-                &crate_.index,
-                initial_flags,
-                &imports_index,
-                stability_policy,
-            );
+            let imports_index =
+                build_imports_and_flags(crate_, &visibility_tracker, &mut flags, stability_policy);
             (visibility_tracker, imports_index, flags)
         };
 
@@ -2070,6 +2044,38 @@ mod tests {
         let field = find_item_id(&rustdoc, "content");
         assert!(indexed.flags[owner].is_pub_reachable());
         assert!(!indexed.flags[field].is_reachable());
+    }
+
+    #[test]
+    fn public_field_inherits_only_public_api_reachability_in_either_path_order() {
+        let rustdoc = load_pregenerated_rustdoc("structs_are_not_modules");
+        let indexed = IndexedCrate::new(&rustdoc);
+        let owner = find_item_id(&rustdoc, "Reexported");
+        let field = find_item_id(&rustdoc, "value");
+
+        assert!(indexed.flags[owner].is_pub_reachable());
+        assert!(indexed.flags[owner].is_non_pub_api_reachable());
+        assert!(indexed.flags[field].is_pub_reachable());
+        assert!(!indexed.flags[field].is_non_pub_api_reachable());
+
+        // Indexing uses the order returned by `publicly_importable_names()`.
+        // Checking both orders catches a visitor that uses only the first or last path.
+        let mut paths = indexed.publicly_importable_names(owner);
+        paths.reverse();
+        let mut inherited = super::ItemFlag::default();
+        super::visit_reachability(
+            &rustdoc.index,
+            &rustdoc.index[owner],
+            &paths,
+            indexed.stability_policy,
+            &mut |id, reachability| {
+                if id == *field {
+                    inherited.record_reachability(reachability);
+                }
+            },
+        );
+        assert!(inherited.is_pub_reachable());
+        assert!(!inherited.is_non_pub_api_reachable());
     }
 
     /// `GENERIC` and `HIDDEN_IMPL` are both `pub` constants on `Reader`.

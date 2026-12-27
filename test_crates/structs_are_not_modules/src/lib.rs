@@ -26,3 +26,10 @@ impl Foo {
 pub fn top_level_function(x: i64) -> i64 {
     x
 }
+
+pub struct Reexported {
+    pub value: (),
+}
+
+#[doc(hidden)]
+pub use Reexported as HiddenAlias;
