@@ -414,6 +414,7 @@ impl<'a> Adapter<'a> for &'a RustdocAdapter<'a> {
                                 | "Trait"
                                 | "Function"
                                 | "Method"
+                                | "Impl"
                                 | "AssociatedType"
                         ),
                         "Variant" => matches!(
