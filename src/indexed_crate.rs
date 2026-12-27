@@ -1542,6 +1542,22 @@ mod tests {
         }
 
         #[test]
+        fn only_rust_std_policy_excludes_methods_in_unstable_impls_from_public_api() {
+            let rustdoc = load_pregenerated_rustdoc(STABILITY_FIXTURE);
+            let method = find_item_id(&rustdoc, "method_inside_unstable_inherent_impl");
+
+            let ordinary = PackageIndex::from_crate(&rustdoc).own_crate.flags[method];
+            assert!(ordinary.is_pub_reachable());
+            assert!(!ordinary.is_non_pub_api_reachable());
+
+            let std = PackageIndex::from_rust_std_component_crate(&rustdoc)
+                .own_crate
+                .flags[method];
+            assert!(!std.is_pub_reachable());
+            assert!(std.is_non_pub_api_reachable());
+        }
+
+        #[test]
         fn default_policy_ignores_rust_std_structured_stability() {
             let rustdoc = load_pregenerated_rustdoc(STABILITY_FIXTURE);
             let item_id = find_item_id(&rustdoc, "unstable_function");
@@ -1659,6 +1675,10 @@ mod tests {
             assert!(!stable_path.modifiers.unstable);
             assert!(!unstable_path.public_api());
             assert!(unstable_path.modifiers.unstable);
+
+            let flags = package_index.own_crate.flags[item_id];
+            assert!(flags.is_pub_reachable());
+            assert!(flags.is_non_pub_api_reachable());
         }
 
         #[test]
@@ -2031,6 +2051,57 @@ mod tests {
             Vec::<ImportablePath<'_>>::new(),
             indexed_crate.publicly_importable_names(const_item)
         );
+    }
+
+    #[test]
+    fn public_field_inherits_reachability_from_a_public_struct() {
+        let rustdoc = load_pregenerated_rustdoc("structs_are_not_modules");
+        let indexed = IndexedCrate::new(&rustdoc);
+        let field = find_item_id(&rustdoc, "field");
+        assert!(indexed.flags[field].is_pub_reachable());
+        assert!(!indexed.flags[field].is_non_pub_api_reachable());
+    }
+
+    #[test]
+    fn private_field_does_not_inherit_reachability_from_a_public_struct() {
+        let rustdoc = load_pregenerated_rustdoc("impl_for_ref");
+        let indexed = IndexedCrate::new(&rustdoc);
+        let owner = find_item_id(&rustdoc, "StringHolder");
+        let field = find_item_id(&rustdoc, "content");
+        assert!(indexed.flags[owner].is_pub_reachable());
+        assert!(!indexed.flags[field].is_reachable());
+    }
+
+    /// `GENERIC` and `HIDDEN_IMPL` are both `pub` constants on `Reader`.
+    /// Only the impl defining `HIDDEN_IMPL` has `#[doc(hidden)]`.
+    #[test]
+    fn associated_constants_inherit_reachability_from_their_impl() {
+        let rustdoc = load_pregenerated_rustdoc("inherent_impl_privacy");
+        let indexed = IndexedCrate::new(&rustdoc);
+
+        let visible = indexed.flags[find_item_id(&rustdoc, "GENERIC")];
+        assert!(visible.is_pub_reachable());
+        assert!(!visible.is_non_pub_api_reachable());
+
+        let hidden = indexed.flags[find_item_id(&rustdoc, "HIDDEN_IMPL")];
+        assert!(!hidden.is_pub_reachable());
+        assert!(hidden.is_non_pub_api_reachable());
+    }
+
+    /// Rustdoc gives `from` the same ID in the blanket `From<T> for T` impls
+    /// for `PublicToken` and `HiddenToken`. Both have a hidden path, but
+    /// `PublicToken` also has a public reexport. Only `HiddenToken` should
+    /// contribute non-public API reachability to `from`.
+    #[test]
+    fn shared_method_inherits_reachability_from_both_owners() {
+        let rustdoc = load_pregenerated_rustdoc("sealing_with_public_reexports");
+        let indexed = IndexedCrate::new(&rustdoc);
+        let method = find_item_id(&rustdoc, "from");
+        assert!(indexed.publicly_importable_names(method).is_empty());
+
+        let flags = indexed.flags[method];
+        assert!(flags.is_pub_reachable());
+        assert!(flags.is_non_pub_api_reachable());
     }
 
     mod reexports {
