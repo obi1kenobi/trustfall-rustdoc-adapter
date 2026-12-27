@@ -44,6 +44,11 @@ impl<'a> VisibilityTracker<'a> {
         }
     }
 
+    /// An `impl` cannot be imported directly. For reachability analysis,
+    /// we return the paths to each type that lists the `impl`, with the
+    /// `impl`'s own modifiers applied. For example, if the `impl` has
+    /// `#[doc(hidden)]`, the same path can be public API for the type
+    /// and non-public API for the `impl`.
     pub(crate) fn collect_publicly_importable_names(&self, id: u32) -> Vec<ImportablePath<'a>> {
         let mut already_visited_ids = Default::default();
         let mut result = Default::default();
@@ -74,6 +79,16 @@ impl<'a> VisibilityTracker<'a> {
         }
 
         let item = &self.inner.index[&rustdoc_types::Id(next_id)];
+
+        // We collect names on the stack as we walk up toward the crate root.
+        // Consider a public struct or union with a public field and an impl block
+        // that defines a public method.
+        // Starting at the field, we push its name and stop at the type.
+        // Starting at the impl, we have no name to push, so the stack is still
+        // empty at the type. We keep walking to collect the type's import paths
+        // because we need them to determine the impl's reachability.
+        // Starting at the method, we reach the impl with the method's name
+        // on the stack and stop because methods cannot be imported.
         if !stack.is_empty()
             && matches!(
                 item.inner,
@@ -81,7 +96,7 @@ impl<'a> VisibilityTracker<'a> {
             )
         {
             // Structs, unions, and impl blocks are not modules.
-            // They *themselves* can be imported, but the items they contain cannot be imported.
+            // The items they contain cannot be imported.
             // Since the stack is non-empty, we must be trying to determine importable names
             // for a descendant item of a struct / union / impl. There are none.
             //
