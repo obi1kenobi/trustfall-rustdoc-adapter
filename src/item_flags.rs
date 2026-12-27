@@ -94,13 +94,24 @@ impl ItemFlag {
     }
 
     #[inline]
-    pub(crate) fn set_pub_reachable(&mut self) {
-        self.0 |= Self::PUB_REACHABLE.0;
+    fn get_reachability(&self) -> Option<Reachability> {
+        // A struct, enum, union or trait with both public and non-public API paths
+        // keeps both flags. Its children inherit only from public API paths.
+        if self.is_pub_reachable() {
+            Some(Reachability::PublicAPI)
+        } else if self.is_non_pub_api_reachable() {
+            Some(Reachability::NonPublicAPI)
+        } else {
+            None
+        }
     }
 
     #[inline]
-    pub(crate) fn set_non_pub_api_reachable(&mut self) {
-        self.0 |= Self::NON_PUB_API_REACHABLE.0;
+    fn record_reachability(&mut self, reachability: Reachability) {
+        self.0 |= match reachability {
+            Reachability::PublicAPI => Self::PUB_REACHABLE.0,
+            Reachability::NonPublicAPI => Self::NON_PUB_API_REACHABLE.0,
+        };
     }
 
     /// Whether this is a built-in size trait whose bounds downstream types can satisfy.
@@ -171,67 +182,35 @@ impl ItemFlag {
             self.0 |= Self::TRAIT_PUB_API_SEALED.0;
         }
     }
-
-    #[inline]
-    fn get_reachability(&self) -> Reachability {
-        let mask = self.0 & (Self::PUB_REACHABLE.0 | Self::NON_PUB_API_REACHABLE.0);
-        if mask == 0 {
-            Reachability::Unreachable
-        } else if mask == Self::NON_PUB_API_REACHABLE.0 {
-            Reachability::NonPublicAPI
-        } else {
-            Reachability::PublicAPI
-        }
-    }
-
-    #[inline]
-    fn apply_reachability(&mut self, reachability: Reachability) {
-        match reachability {
-            Reachability::Unreachable => {}
-            Reachability::NonPublicAPI => self.set_non_pub_api_reachable(),
-            Reachability::PublicAPI => self.set_pub_reachable(),
-        }
-    }
 }
 
+/// A single contribution to an item's reachability.
+///
+/// [`ItemFlag`] can accumulate both kinds of reachability from different
+/// paths or owners. For example, the same item may be importable via both
+/// a public API path and a separate `#[doc(hidden)]` non-public API path.
 #[derive(Debug, Clone, Copy)]
 enum Reachability {
-    Unreachable,
     NonPublicAPI,
     PublicAPI,
 }
 
 impl Reachability {
-    fn from_parent(
-        parent_reachability: Self,
-        item: &Item,
-        stability_policy: PublicApiStabilityPolicy,
-    ) -> Self {
-        match parent_reachability {
-            Reachability::Unreachable => parent_reachability,
-            Reachability::NonPublicAPI => match item.visibility {
-                rustdoc_types::Visibility::Public | rustdoc_types::Visibility::Default => {
-                    Reachability::NonPublicAPI
-                }
-                rustdoc_types::Visibility::Crate | rustdoc_types::Visibility::Restricted { .. } => {
-                    Reachability::Unreachable
-                }
-            },
-            Reachability::PublicAPI => match item.visibility {
-                rustdoc_types::Visibility::Public | rustdoc_types::Visibility::Default => {
-                    if stability_policy.item_is_unstable(item)
-                        || (item.deprecation.is_none()
-                            && item.attrs.iter().any(Attribute::is_doc_hidden))
-                    {
-                        Reachability::NonPublicAPI
-                    } else {
-                        Reachability::PublicAPI
-                    }
-                }
-                rustdoc_types::Visibility::Crate | rustdoc_types::Visibility::Restricted { .. } => {
-                    Reachability::Unreachable
-                }
-            },
+    fn for_child(self, item: &Item, stability_policy: PublicApiStabilityPolicy) -> Option<Self> {
+        match item.visibility {
+            rustdoc_types::Visibility::Crate | rustdoc_types::Visibility::Restricted { .. } => {
+                return None;
+            }
+            rustdoc_types::Visibility::Public | rustdoc_types::Visibility::Default => {}
+        }
+
+        if matches!(self, Self::NonPublicAPI)
+            || stability_policy.item_is_unstable(item)
+            || (item.deprecation.is_none() && item.attrs.iter().any(Attribute::is_doc_hidden))
+        {
+            Some(Self::NonPublicAPI)
+        } else {
+            Some(Self::PublicAPI)
         }
     }
 }
@@ -266,188 +245,201 @@ pub(crate) fn compute_reachability_and_sealing(
     stability_policy: PublicApiStabilityPolicy,
 ) -> HashMap<Id, ItemFlag> {
     // First, initialize the flags of all top-level importable items.
-    imports_index
-        .values()
-        .flatten()
-        .for_each(|(item, modifiers)| {
-            let flag = flags.get_mut(&item.id).expect("missing flag for item");
-            if modifiers.public_api() {
-                flag.set_pub_reachable();
-            } else {
-                flag.set_non_pub_api_reachable();
-            }
-        });
+    for (item, modifiers) in imports_index.values().flatten() {
+        let reachability = if modifiers.public_api() {
+            Reachability::PublicAPI
+        } else {
+            Reachability::NonPublicAPI
+        };
+        flags
+            .get_mut(&item.id)
+            .expect("missing flag for item")
+            .record_reachability(reachability);
+    }
 
-    // Then, traverse the children of all top-level items to set the flags of those child items.
-    index.values().for_each(|item| {
-        let parent_reachability = flags[&item.id].get_reachability();
-        match &item.inner {
-            rustdoc_types::ItemEnum::Union(inner) => {
-                set_field_flags_index(
-                    inner.fields.iter().filter_map(|id| index.get(id)),
-                    &mut flags,
-                    parent_reachability,
-                    stability_policy,
-                );
-                set_impl_flags_index(
-                    index,
-                    inner.impls.iter().filter_map(|id| index.get(id)),
-                    &mut flags,
-                    parent_reachability,
-                    stability_policy,
-                );
-            }
-            rustdoc_types::ItemEnum::Struct(inner) => {
-                match &inner.kind {
-                    rustdoc_types::StructKind::Unit => {}
-                    rustdoc_types::StructKind::Tuple(ids) => {
-                        set_field_flags_index(
-                            ids.iter()
-                                .filter_map(|x| x.as_ref())
-                                .filter_map(|id| index.get(id)),
-                            &mut flags,
-                            parent_reachability,
-                            stability_policy,
-                        );
-                    }
-                    rustdoc_types::StructKind::Plain { fields, .. } => {
-                        set_field_flags_index(
-                            fields.iter().filter_map(|id| index.get(id)),
-                            &mut flags,
-                            parent_reachability,
-                            stability_policy,
-                        );
-                    }
-                }
-
-                set_impl_flags_index(
-                    index,
-                    inner.impls.iter().filter_map(|id| index.get(id)),
-                    &mut flags,
-                    parent_reachability,
-                    stability_policy,
-                );
-            }
-            rustdoc_types::ItemEnum::Enum(inner) => {
-                set_variant_flags_index(
-                    index,
-                    inner.variants.iter().filter_map(|id| index.get(id)),
-                    &mut flags,
-                    parent_reachability,
-                    stability_policy,
-                );
-                set_impl_flags_index(
-                    index,
-                    inner.impls.iter().filter_map(|id| index.get(id)),
-                    &mut flags,
-                    parent_reachability,
-                    stability_policy,
-                );
-            }
-            rustdoc_types::ItemEnum::Trait(inner) => {
-                set_assoc_item_flags_index(
-                    inner.items.iter().filter_map(|id| index.get(id)),
-                    &mut flags,
-                    parent_reachability,
-                    stability_policy,
-                );
-            }
-            _ => {}
-        }
-    });
+    // Then, traverse the children of reachable top-level items
+    // to set the flags of those child items.
+    for item in index.values() {
+        let Some(parent_reachability) = flags[&item.id].get_reachability() else {
+            continue;
+        };
+        visit_children(
+            index,
+            item,
+            parent_reachability,
+            stability_policy,
+            &mut |id, reachability| {
+                flags
+                    .get_mut(&id)
+                    .expect("missing flag for item")
+                    .record_reachability(reachability);
+            },
+        );
+    }
 
     sealed_trait::compute_trait_flags(index, &mut flags, stability_policy);
 
     flags
 }
 
-fn set_field_flags_index<'a>(
-    fields: impl Iterator<Item = &'a Item>,
-    flags: &mut HashMap<Id, ItemFlag>,
+fn visit_children(
+    index: &HashMap<Id, Item>,
+    item: &Item,
     parent_reachability: Reachability,
     stability_policy: PublicApiStabilityPolicy,
+    record: &mut impl FnMut(Id, Reachability),
 ) {
-    fields.for_each(|item| {
-        let reachability = Reachability::from_parent(parent_reachability, item, stability_policy);
-        let flag = flags.get_mut(&item.id).expect("missing flag for item");
-        flag.apply_reachability(reachability);
-    })
+    match &item.inner {
+        rustdoc_types::ItemEnum::Union(inner) => {
+            visit_leaf_items(
+                inner.fields.iter().filter_map(|id| index.get(id)),
+                parent_reachability,
+                stability_policy,
+                record,
+            );
+            visit_impls(
+                index,
+                inner.impls.iter().filter_map(|id| index.get(id)),
+                parent_reachability,
+                stability_policy,
+                record,
+            );
+        }
+        rustdoc_types::ItemEnum::Struct(inner) => {
+            match &inner.kind {
+                rustdoc_types::StructKind::Unit => {}
+                rustdoc_types::StructKind::Tuple(ids) => {
+                    visit_leaf_items(
+                        ids.iter()
+                            .filter_map(|x| x.as_ref())
+                            .filter_map(|id| index.get(id)),
+                        parent_reachability,
+                        stability_policy,
+                        record,
+                    );
+                }
+                rustdoc_types::StructKind::Plain { fields, .. } => {
+                    visit_leaf_items(
+                        fields.iter().filter_map(|id| index.get(id)),
+                        parent_reachability,
+                        stability_policy,
+                        record,
+                    );
+                }
+            }
+
+            visit_impls(
+                index,
+                inner.impls.iter().filter_map(|id| index.get(id)),
+                parent_reachability,
+                stability_policy,
+                record,
+            );
+        }
+        rustdoc_types::ItemEnum::Enum(inner) => {
+            visit_variants(
+                index,
+                inner.variants.iter().filter_map(|id| index.get(id)),
+                parent_reachability,
+                stability_policy,
+                record,
+            );
+            visit_impls(
+                index,
+                inner.impls.iter().filter_map(|id| index.get(id)),
+                parent_reachability,
+                stability_policy,
+                record,
+            );
+        }
+        rustdoc_types::ItemEnum::Trait(inner) => {
+            visit_leaf_items(
+                inner.items.iter().filter_map(|id| index.get(id)),
+                parent_reachability,
+                stability_policy,
+                record,
+            );
+        }
+        _ => {}
+    }
 }
 
-fn set_variant_flags_index<'a>(
-    index: &HashMap<Id, Item>,
-    variants: impl Iterator<Item = &'a Item>,
-    flags: &mut HashMap<Id, ItemFlag>,
+fn visit_leaf_items<'a>(
+    items: impl Iterator<Item = &'a Item>,
     parent_reachability: Reachability,
     stability_policy: PublicApiStabilityPolicy,
+    record: &mut impl FnMut(Id, Reachability),
 ) {
-    variants.for_each(|item| {
-        let reachability = Reachability::from_parent(parent_reachability, item, stability_policy);
-        let flag = flags.get_mut(&item.id).expect("missing flag for item");
-        flag.apply_reachability(reachability);
+    for item in items {
+        if let Some(reachability) = parent_reachability.for_child(item, stability_policy) {
+            record(item.id, reachability);
+        }
+    }
+}
+
+fn visit_variants<'a>(
+    index: &HashMap<Id, Item>,
+    variants: impl Iterator<Item = &'a Item>,
+    parent_reachability: Reachability,
+    stability_policy: PublicApiStabilityPolicy,
+    record: &mut impl FnMut(Id, Reachability),
+) {
+    for item in variants {
+        let Some(reachability) = parent_reachability.for_child(item, stability_policy) else {
+            continue;
+        };
+        record(item.id, reachability);
 
         match &item.inner {
             rustdoc_types::ItemEnum::Variant(variant) => match &variant.kind {
                 rustdoc_types::VariantKind::Plain => {}
                 rustdoc_types::VariantKind::Tuple(ids) => {
-                    set_field_flags_index(
+                    visit_leaf_items(
                         ids.iter()
                             .filter_map(|x| x.as_ref())
                             .filter_map(|id| index.get(id)),
-                        flags,
                         reachability,
                         stability_policy,
+                        record,
                     );
                 }
                 rustdoc_types::VariantKind::Struct { fields, .. } => {
-                    set_field_flags_index(
+                    visit_leaf_items(
                         fields.iter().filter_map(|id| index.get(id)),
-                        flags,
                         reachability,
                         stability_policy,
+                        record,
                     );
                 }
             },
             _ => unreachable!("not a variant item: {item:?}"),
         }
-    })
+    }
 }
 
-fn set_impl_flags_index<'a>(
+fn visit_impls<'a>(
     index: &HashMap<Id, Item>,
     impls: impl Iterator<Item = &'a Item>,
-    flags: &mut HashMap<Id, ItemFlag>,
     parent_reachability: Reachability,
     stability_policy: PublicApiStabilityPolicy,
+    record: &mut impl FnMut(Id, Reachability),
 ) {
-    impls.for_each(|item| {
-        let reachability = Reachability::from_parent(parent_reachability, item, stability_policy);
-        let flag = flags.get_mut(&item.id).expect("missing flag for item");
-        flag.apply_reachability(reachability);
+    for item in impls {
+        let Some(reachability) = parent_reachability.for_child(item, stability_policy) else {
+            continue;
+        };
+        record(item.id, reachability);
 
         match &item.inner {
             rustdoc_types::ItemEnum::Impl(impl_inner) => {
-                set_assoc_item_flags_index(
+                visit_leaf_items(
                     impl_inner.items.iter().filter_map(|id| index.get(id)),
-                    flags,
                     reachability,
                     stability_policy,
+                    record,
                 );
             }
             _ => unreachable!("not an impl item: {item:?}"),
         }
-    })
-}
-
-fn set_assoc_item_flags_index<'a>(
-    assoc_items: impl Iterator<Item = &'a Item>,
-    flags: &mut HashMap<Id, ItemFlag>,
-    parent_reachability: Reachability,
-    stability_policy: PublicApiStabilityPolicy,
-) {
-    assoc_items.for_each(|item| {
-        let reachability = Reachability::from_parent(parent_reachability, item, stability_policy);
-        let flag = flags.get_mut(&item.id).expect("missing flag for item");
-        flag.apply_reachability(reachability);
-    })
+    }
 }
