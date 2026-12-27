@@ -6618,6 +6618,45 @@ fn proc_macros() {
     similar_asserts::assert_eq!(expected_results, results);
 }
 
+/// The only item with generic parameters in this fixture is `impl<T> Zed for T`.
+#[test]
+fn generic_item_includes_impls() {
+    get_test_data!(data, impl_trait_in_fn_trait_return);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on GenericItem {
+                kind: __typename @output
+                item_name: name @output
+                generic_parameter {
+                    name @output
+                }
+            }
+        }
+    }
+}
+"#;
+    let rows: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        BTreeMap::<&str, &str>::new(),
+    )
+    .expect("failed to query generic parameters")
+    .collect();
+
+    assert_eq!(
+        rows,
+        [btreemap! {
+            "kind".into() => "Impl".into(),
+            "item_name".into() => FieldValue::Null,
+            "name".into() => "T".into(),
+        }]
+    );
+}
+
 #[test]
 fn generic_parameters() {
     get_test_data!(data, generic_parameters);
@@ -6629,6 +6668,8 @@ fn generic_parameters() {
     Crate {
         item {
             ... on GenericItem {
+                # Only `Impl` is unnamed. A missing name on any other kind should fail this test.
+                __typename @filter(op: "!=", value: ["$impl_kind"])
                 name @output
 
                 generic_parameter {
@@ -6680,7 +6721,7 @@ fn generic_parameters() {
 "#;
 
     let variables: BTreeMap<&str, i64> = BTreeMap::default();
-    let top_level_variables: BTreeMap<&str, &str> = BTreeMap::default();
+    let top_level_variables = btreemap! { "impl_kind" => "Impl" };
 
     let schema =
         Schema::parse(include_str!("../rustdoc_schema.graphql")).expect("schema failed to parse");
@@ -6696,7 +6737,7 @@ fn generic_parameters() {
         &schema,
         adapter.clone(),
         top_level_query,
-        top_level_variables.clone(),
+        top_level_variables,
     )
     .expect("failed to run top level query")
     .chain(
@@ -6913,6 +6954,8 @@ fn generic_type_parameters() {
     Crate {
         item {
             ... on GenericItem {
+                # Only `Impl` is unnamed. A missing name on any other kind should fail this test.
+                __typename @filter(op: "!=", value: ["$impl_kind"])
                 name @output
 
                 generic_parameter {
@@ -6985,7 +7028,7 @@ fn generic_type_parameters() {
 "#;
 
     let variables: BTreeMap<&str, i64> = BTreeMap::default();
-    let top_level_variables: BTreeMap<&str, &str> = BTreeMap::default();
+    let top_level_variables = btreemap! { "impl_kind" => "Impl" };
 
     let schema =
         Schema::parse(include_str!("../rustdoc_schema.graphql")).expect("schema failed to parse");
@@ -7003,7 +7046,7 @@ fn generic_type_parameters() {
         &schema,
         adapter.clone(),
         top_level_query,
-        top_level_variables.clone(),
+        top_level_variables,
     )
     .expect("failed to run top level query")
     .chain(
@@ -7203,6 +7246,8 @@ fn generic_const_parameters() {
     Crate {
         item {
             ... on GenericItem {
+                # Only `Impl` is unnamed. A missing name on any other kind should fail this test.
+                __typename @filter(op: "!=", value: ["$impl_kind"])
                 name @output
 
                 generic_parameter {
@@ -7260,7 +7305,7 @@ fn generic_const_parameters() {
 "#;
 
     let variables: BTreeMap<&str, i64> = BTreeMap::default();
-    let top_level_variables: BTreeMap<&str, &str> = BTreeMap::default();
+    let top_level_variables = btreemap! { "impl_kind" => "Impl" };
 
     let schema =
         Schema::parse(include_str!("../rustdoc_schema.graphql")).expect("schema failed to parse");
@@ -7276,7 +7321,7 @@ fn generic_const_parameters() {
         &schema,
         adapter.clone(),
         top_level_query,
-        top_level_variables.clone(),
+        top_level_variables,
     )
     .expect("failed to run top level query")
     .chain(
@@ -10880,7 +10925,8 @@ fn generic_param_positions() {
         item {
             ... on GenericItem {
                 item: name @output
-                item_kind: __typename @output
+                # Only `Impl` is unnamed. A missing name on any other kind should fail this test.
+                item_kind: __typename @filter(op: "!=", value: ["$impl_kind"]) @output
 
                 generic_parameter {
                     name @output
@@ -10894,6 +10940,7 @@ fn generic_param_positions() {
     "#;
 
     let variables: BTreeMap<&str, &str> = BTreeMap::new();
+    let top_level_variables = btreemap! { "impl_kind" => "Impl" };
 
     let schema =
         Schema::parse(include_str!("../rustdoc_schema.graphql")).expect("schema failed to parse");
@@ -10908,7 +10955,7 @@ fn generic_param_positions() {
     }
 
     let mut results: Vec<_> =
-        trustfall::execute_query(&schema, adapter.clone(), query, variables.clone())
+        trustfall::execute_query(&schema, adapter.clone(), query, top_level_variables)
             .expect("failed to run query")
             .map(|row| row.try_into_struct().expect("shape mismatch"))
             .collect();
@@ -13652,6 +13699,8 @@ fn generic_type_param_maybe_sized() {
     Crate {
         item {
             ... on GenericItem {
+                # Only `Impl` is unnamed. A missing name on any other kind should fail this test.
+                __typename @filter(op: "!=", value: ["$impl_kind"])
                 name @output
                 name @filter(op: "!=", value: ["$method_name"])
 
@@ -13732,8 +13781,7 @@ fn generic_type_param_maybe_sized() {
 "#;
 
     let variables: BTreeMap<&str, i64> = BTreeMap::default();
-    let mut top_level_variables: BTreeMap<&str, &str> = BTreeMap::default();
-    top_level_variables.insert("method_name", "method");
+    let top_level_variables = btreemap! { "impl_kind" => "Impl", "method_name" => "method" };
 
     let schema =
         Schema::parse(include_str!("../rustdoc_schema.graphql")).expect("schema failed to parse");
@@ -13749,7 +13797,7 @@ fn generic_type_param_maybe_sized() {
         &schema,
         adapter.clone(),
         top_level_query,
-        top_level_variables.clone(),
+        top_level_variables,
     )
     .expect("failed to run top level query")
     .chain(
