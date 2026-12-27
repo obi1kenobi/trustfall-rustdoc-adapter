@@ -522,6 +522,12 @@ fn build_imports_and_flags<'a>(
     stability_policy: PublicApiStabilityPolicy,
 ) -> HashMap<Path<'a>, Vec<&'a Item>> {
     let resolve = |(id, item): (&Id, &'a Item)| {
+        // This filter feeds both `imports_index` and reachability analysis.
+        // Given `pub struct Foo;` and `#[doc(hidden)] pub use Foo as Bar;`,
+        // visiting the struct records both reachability flags for it.
+        // Its children inherit only from public API paths. Filtering out
+        // `impl` blocks here would skip the separate visit that records
+        // their non-public API reachability through `Bar`.
         if !supported_item_kind(item) {
             return None;
         }
@@ -549,7 +555,7 @@ fn build_imports_and_flags<'a>(
                         stability_policy,
                         &mut |id, reachability| updates.push((id, reachability)),
                     );
-                    imports.extend(paths.into_iter().map(|p| (p.path, item)));
+                    imports.extend(import_entries(item, paths));
                     (imports, updates)
                 },
             )
@@ -590,12 +596,25 @@ fn build_imports_and_flags<'a>(
                             .record_reachability(reachability);
                     },
                 );
-                paths.into_iter().map(move |p| (p.path, item))
+                import_entries(item, paths)
             });
         let imports = group_by_key(imports);
         sealed_trait::compute_trait_flags(&crate_.index, flags, stability_policy);
         imports
     }
+}
+
+fn import_entries<'a>(
+    item: &'a Item,
+    paths: Vec<ImportablePath<'a>>,
+) -> impl Iterator<Item = (Path<'a>, &'a Item)> {
+    // `imports_index` serves queries for items importable by path.
+    // An `impl` cannot be imported directly.
+    let paths = match item.inner {
+        ItemEnum::Impl(..) => Vec::new(),
+        _ => paths,
+    };
+    paths.into_iter().map(move |p| (p.path, item))
 }
 
 fn build_impl_owner_index(index: &HashMap<Id, Item>) -> HashMap<Id, Id> {
@@ -2025,6 +2044,31 @@ mod tests {
             Vec::<ImportablePath<'_>>::new(),
             indexed_crate.publicly_importable_names(const_item)
         );
+    }
+
+    /// An `Impl` cannot satisfy an `importable_path` constraint on `Crate.item`,
+    /// so query results would hide any extra `Impl` entries in the index.
+    /// To avoid this, we check the index directly.
+    #[test]
+    fn impls_keep_both_reachability_flags_without_appearing_in_the_imports_index() {
+        let rustdoc = load_pregenerated_rustdoc("structs_are_not_modules");
+        let indexed = IndexedCrate::new(&rustdoc);
+        let owner = find_item_id(&rustdoc, "Reexported");
+
+        for name in ["Reexported", "HiddenAlias"] {
+            let path = ["structs_are_not_modules", name];
+            assert_eq!(
+                indexed.imports_index[path.as_slice()],
+                [&rustdoc.index[owner]]
+            );
+        }
+
+        let impls = super::listed_impls(&rustdoc.index[owner]);
+        assert!(!impls.is_empty());
+        for id in impls {
+            assert!(indexed.flags[id].is_pub_reachable());
+            assert!(indexed.flags[id].is_non_pub_api_reachable());
+        }
     }
 
     #[test]
