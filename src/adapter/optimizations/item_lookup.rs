@@ -354,7 +354,7 @@ fn resolve_items_by_importable_path_field_value<'a>(
         .map(|x| x.as_str().unwrap())
         .collect();
     if let Some(items) = crate_vertex.imports_index.get(path_components.as_slice()) {
-        let base_iter = items.iter().map(|(item, _)| item).copied();
+        let base_iter = items.iter().copied();
         if let Some(destination_type) = destination_type {
             match destination_type {
                 "Function" => Box::new(base_iter.filter(move |item| {

@@ -1,10 +1,7 @@
 use rustdoc_types::{Id, Item, ItemSummary};
 
 use crate::{
-    attributes::Attribute,
-    hashtables::HashMap,
-    indexed_crate::{Modifiers, Path},
-    sealed_trait,
+    attributes::Attribute, hashtables::HashMap, indexed_crate::ImportablePath,
     stability::PublicApiStabilityPolicy,
 };
 
@@ -94,20 +91,7 @@ impl ItemFlag {
     }
 
     #[inline]
-    fn get_reachability(&self) -> Option<Reachability> {
-        // A struct, enum, union or trait with both public and non-public API paths
-        // keeps both flags. Its children inherit only from public API paths.
-        if self.is_pub_reachable() {
-            Some(Reachability::PublicAPI)
-        } else if self.is_non_pub_api_reachable() {
-            Some(Reachability::NonPublicAPI)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn record_reachability(&mut self, reachability: Reachability) {
+    pub(crate) fn record_reachability(&mut self, reachability: Reachability) {
         self.0 |= match reachability {
             Reachability::PublicAPI => Self::PUB_REACHABLE.0,
             Reachability::NonPublicAPI => Self::NON_PUB_API_REACHABLE.0,
@@ -190,7 +174,7 @@ impl ItemFlag {
 /// paths or owners. For example, the same item may be importable via both
 /// a public API path and a separate `#[doc(hidden)]` non-public API path.
 #[derive(Debug, Clone, Copy)]
-enum Reachability {
+pub(crate) enum Reachability {
     NonPublicAPI,
     PublicAPI,
 }
@@ -238,57 +222,36 @@ pub(crate) fn initialize_flags(
         .collect()
 }
 
-pub(crate) fn compute_reachability_and_sealing(
-    index: &HashMap<Id, Item>,
-    mut flags: HashMap<Id, ItemFlag>,
-    imports_index: &HashMap<Path<'_>, Vec<(&Item, Modifiers)>>,
-    stability_policy: PublicApiStabilityPolicy,
-) -> HashMap<Id, ItemFlag> {
-    // First, initialize the flags of all top-level importable items.
-    for (item, modifiers) in imports_index.values().flatten() {
-        let reachability = if modifiers.public_api() {
-            Reachability::PublicAPI
-        } else {
-            Reachability::NonPublicAPI
-        };
-        flags
-            .get_mut(&item.id)
-            .expect("missing flag for item")
-            .record_reachability(reachability);
-    }
-
-    // Then, traverse the children of reachable top-level items
-    // to set the flags of those child items.
-    for item in index.values() {
-        let Some(parent_reachability) = flags[&item.id].get_reachability() else {
-            continue;
-        };
-        visit_children(
-            index,
-            item,
-            parent_reachability,
-            stability_policy,
-            &mut |id, reachability| {
-                flags
-                    .get_mut(&id)
-                    .expect("missing flag for item")
-                    .record_reachability(reachability);
-            },
-        );
-    }
-
-    sealed_trait::compute_trait_flags(index, &mut flags, stability_policy);
-
-    flags
-}
-
-fn visit_children(
+/// Report how `item` is reachable and what its children inherit.
+/// Pass all of `item`'s importable paths under `stability_policy`
+/// in one nonempty slice.
+///
+/// A struct, enum, union or trait with both public and non-public API paths
+/// keeps both flags. Its children inherit only from public API paths.
+/// For example, visiting the paths of `pub struct S { pub x: u8 }` separately
+/// would incorrectly give `x` both flags.
+///
+/// A child can also have its own import paths or inherit reachability
+/// from several owners. Combine all contributions for each ID with
+/// [`ItemFlag::record_reachability`].
+pub(crate) fn visit_reachability(
     index: &HashMap<Id, Item>,
     item: &Item,
-    parent_reachability: Reachability,
+    paths: &[ImportablePath<'_>],
     stability_policy: PublicApiStabilityPolicy,
     record: &mut impl FnMut(Id, Reachability),
 ) {
+    debug_assert!(!paths.is_empty());
+    let mut parent_reachability = Reachability::NonPublicAPI;
+    for path in paths {
+        if path.public_api() {
+            parent_reachability = Reachability::PublicAPI;
+            record(item.id, Reachability::PublicAPI);
+        } else {
+            record(item.id, Reachability::NonPublicAPI);
+        }
+    }
+
     match &item.inner {
         rustdoc_types::ItemEnum::Union(inner) => {
             visit_leaf_items(
