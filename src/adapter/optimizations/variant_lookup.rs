@@ -39,29 +39,6 @@ fn resolve_enum_variants_slow_path<'a>(
     )
 }
 
-fn resolve_enum_variant_by_name<'a>(
-    origin: Origin,
-    item_vertex: &'a Item,
-    name: FieldValue,
-    variant_name_index: &'a HashMap<(Id, &str), (&'a Item, usize)>,
-    item_index: &'a HashMap<Id, Item>,
-) -> VertexIterator<'a, Vertex<'a>> {
-    match name {
-        FieldValue::String(name) => match variant_name_index.get(&(item_vertex.id, &name)) {
-            Some((item, index)) => {
-                let discriminants = Rc::new(LazyDiscriminants::new(item_vertex, item_index));
-                Box::new(std::iter::once(origin.make_variant_vertex(
-                    item,
-                    discriminants.clone(),
-                    *index,
-                )))
-            }
-            None => Box::new(std::iter::empty()),
-        },
-        _ => Box::new(std::iter::empty()),
-    }
-}
-
 fn resolve_enum_variant_by_candidate_value<'a>(
     origin: Origin,
     item_vertex: &'a Item,
@@ -70,13 +47,35 @@ fn resolve_enum_variant_by_candidate_value<'a>(
     item_index: &'a HashMap<Id, Item>,
 ) -> VertexIterator<'a, Vertex<'a>> {
     match candidate {
-        CandidateValue::Impossible => Box::new(std::iter::empty()),
-        CandidateValue::Single(name) => {
-            resolve_enum_variant_by_name(origin, item_vertex, name, variant_name_index, item_index)
+        // The schema allows `is_null` on `Variant.name`, but building
+        // the variant index requires every variant to have a name.
+        CandidateValue::Impossible | CandidateValue::Single(FieldValue::Null) => {
+            Box::new(std::iter::empty())
         }
-        CandidateValue::Multiple(values) => Box::new(values.into_iter().flat_map(move |name| {
-            resolve_enum_variant_by_name(origin, item_vertex, name, variant_name_index, item_index)
-        })),
+        CandidateValue::Single(name) => {
+            let name = name.as_str().expect("variant name was not a string");
+            let Some((item, index)) = variant_name_index.get(&(item_vertex.id, name)) else {
+                return Box::new(std::iter::empty());
+            };
+            let discriminants = Rc::new(LazyDiscriminants::new(item_vertex, item_index));
+            Box::new(std::iter::once(origin.make_variant_vertex(
+                item,
+                discriminants,
+                *index,
+            )))
+        }
+        CandidateValue::Multiple(names) => {
+            let mut discriminants = None;
+            Box::new(
+                super::distinct_non_null_names(names).filter_map(move |name| {
+                    let (item, index) = variant_name_index.get(&(item_vertex.id, &name))?;
+                    let shared = discriminants.get_or_insert_with(|| {
+                        Rc::new(LazyDiscriminants::new(item_vertex, item_index))
+                    });
+                    Some(origin.make_variant_vertex(item, shared.clone(), *index))
+                }),
+            )
+        }
         _ => resolve_enum_variants_slow_path(origin, item_vertex, item_index),
     }
 }
