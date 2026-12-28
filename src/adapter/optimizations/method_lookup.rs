@@ -25,16 +25,17 @@ pub(crate) fn resolve_impl_methods<'a, V: AsVertex<Vertex<'a>> + 'a>(
     // Is the `name` value within that edge known, either statically or dynamically?
     // If so, we can use an index to look up a specific method directly.
     //
-    // There's no advantage in our implementation between knowing values
-    // statically vs dynamically, so we check the dynamic case first since
-    // it might be more specific.
-    if let Some(resolver) = neighbor_info.dynamically_required_property("name") {
-        resolver.resolve_with(&adapter, contexts, move |vertex, candidate| {
-            resolve_method_from_candidate_value(adapter, vertex, candidate)
-        })
-    } else if let Some(candidate) = neighbor_info.statically_required_property("name") {
+    // Trustfall still applies the tag filter to each method we return.
+    // Only resolve the tag here if we lack static lookup keys.
+    if let Some(candidate) = neighbor_info.statically_required_property("name")
+        && !matches!(candidate, CandidateValue::All | CandidateValue::Range(_))
+    {
         resolve_neighbors_with(contexts, move |vertex| {
             resolve_method_from_candidate_value(adapter, vertex, candidate.clone())
+        })
+    } else if let Some(resolver) = neighbor_info.dynamically_required_property("name") {
+        resolver.resolve_with(&adapter, contexts, move |vertex, candidate| {
+            resolve_method_from_candidate_value(adapter, vertex, candidate)
         })
     } else {
         resolve_neighbors_with(contexts, move |vertex| {
