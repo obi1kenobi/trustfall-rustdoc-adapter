@@ -469,38 +469,39 @@ fn resolve_function_by_export_name<'a>(
     origin: Origin,
     export_name: CandidateValue<FieldValue>,
 ) -> VertexIterator<'a, Vertex<'a>> {
+    // The export name index also serves `Crate.ffi_exported_function`,
+    // which includes methods and associated functions. Filter index hits
+    // by crate and owner just as in a full `Crate.item` scan.
     match export_name {
         CandidateValue::Impossible => Box::new(std::iter::empty()),
-        CandidateValue::Single(value) => Box::new(
-            resolve_function_by_export_name_field_value(crate_vertex, origin, &value).into_iter(),
-        ),
-        CandidateValue::Multiple(values) => Box::new(values.into_iter().filter_map(move |value| {
-            resolve_function_by_export_name_field_value(crate_vertex, origin, &value)
-        })),
-        _ => {
-            // fall through to slow path
-            resolve_items_slow_path(crate_vertex, origin)
+        CandidateValue::Single(FieldValue::String(name)) => {
+            let Some(&item) = crate_vertex.export_name_index.get(name.as_ref()) else {
+                return Box::new(std::iter::empty());
+            };
+            resolve_top_level_items(crate_vertex, origin, std::iter::once(item))
         }
-    }
-}
-
-fn resolve_function_by_export_name_field_value<'a>(
-    crate_vertex: &'a IndexedCrate<'a>,
-    origin: Origin,
-    export_name: &FieldValue,
-) -> Option<Vertex<'a>> {
-    match export_name {
-        FieldValue::String(export_name) => crate_vertex
-            .export_name_index
-            .get(export_name.as_ref())
-            .map(|item| origin.make_item_vertex(item)),
-        _ => None,
+        CandidateValue::Multiple(names) if !names.contains(&FieldValue::Null) => {
+            let items = super::distinct_non_null_names(names)
+                .filter_map(move |name| crate_vertex.export_name_index.get(name.as_ref()).copied());
+            resolve_top_level_items(crate_vertex, origin, items)
+        }
+        // Functions without an export name have no index entry. When `null`
+        // remains a candidate, scan once and let Trustfall apply the entire filter.
+        _ => resolve_items_slow_path(crate_vertex, origin),
     }
 }
 
 fn resolve_items_slow_path<'a>(
     crate_vertex: &'a IndexedCrate,
     origin: Origin,
+) -> VertexIterator<'a, Vertex<'a>> {
+    resolve_top_level_items(crate_vertex, origin, crate_vertex.inner.index.values())
+}
+
+fn resolve_top_level_items<'a>(
+    crate_vertex: &'a IndexedCrate<'a>,
+    origin: Origin,
+    items: impl Iterator<Item = &'a Item> + 'a,
 ) -> VertexIterator<'a, Vertex<'a>> {
     // When listing the items in the crate index, ensure we return
     // only the items that belong to the crate itself.
@@ -511,10 +512,7 @@ fn resolve_items_slow_path<'a>(
     // We look up the `crate_id` of the root module of the crate, and then discard any items
     // that don't belong to that same `crate_id`. This matches the fast-path behavior.
     let own_crate_id = crate_vertex.inner.index[&crate_vertex.inner.root].crate_id;
-    let items = crate_vertex
-        .inner
-        .index
-        .values()
+    let items = items
         .filter(move |item| item.crate_id == own_crate_id)
         .filter(move |item| {
             // We don't consider methods as top-level items in a crate.
