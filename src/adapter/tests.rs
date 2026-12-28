@@ -10763,6 +10763,35 @@ fn method_lookup_on_external_self_type() {
     assert_eq!(rows, [btreemap! { "name".into() => "read".into() }]);
 }
 
+/// Starting at the impl bypasses the owner lookup, which would otherwise
+/// discard every impl before the query reaches the `method` edge.
+#[test]
+fn method_lookup_by_null_name_matches_nothing() {
+    get_test_data!(data, method_lookup_optimization);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Impl {
+                method {
+                    name @filter(op: "is_null") @output
+                }
+            }
+        }
+    }
+}
+"#;
+    let mut rows = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        BTreeMap::<String, FieldValue>::new(),
+    )
+    .expect("failed to query methods by null name");
+    assert_eq!(rows.next(), None);
+}
+
 /// The parameter list distinguishes the pointer impl's inherited `first()`
 /// from the pointee's inherent `first(&self)`. Only the pointee defines `second(&self)`.
 #[test]
@@ -10911,6 +10940,77 @@ fn impl_lookup_by_multiple_method_names_visits_each_impl_once() {
     expected_results.sort_unstable();
 
     similar_asserts::assert_eq!(expected_results, results);
+}
+
+/// `Example` and `SameNameExample` each have a method named `method`.
+/// Incorrectly deduplicating names across impls would drop one of the two owners.
+#[test]
+fn impl_lookup_ignores_null_and_duplicate_method_names() {
+    get_test_data!(data, defaulted_trait_items_overridden_in_impls);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                owner: name @output
+                impl {
+                    method {
+                        name @filter(op: "one_of", value: ["$names"])
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let names = vec![None, Some("method"), Some("missing"), Some("method")];
+    let mut owners: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "names" => names },
+    )
+    .expect("failed to query methods by name")
+    .map(|row| {
+        row["owner"]
+            .as_str()
+            .expect("missing owner name")
+            .to_owned()
+    })
+    .collect();
+    owners.sort_unstable();
+
+    assert_eq!(owners, ["Example", "SameNameExample"]);
+}
+
+#[test]
+fn impl_lookup_by_null_method_name_matches_nothing() {
+    get_test_data!(data, method_lookup_optimization);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                inherent_impl {
+                    method {
+                        name @filter(op: "is_null") @output
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let mut rows = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        BTreeMap::<String, FieldValue>::new(),
+    )
+    .expect("failed to query impls by null method name");
+    assert_eq!(rows.next(), None);
 }
 
 #[test]

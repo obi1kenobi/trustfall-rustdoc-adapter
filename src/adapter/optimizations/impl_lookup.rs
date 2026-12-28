@@ -97,8 +97,14 @@ fn resolve_impl_based_on_method_name_candidate<'a>(
     let impl_index = &adapter.crate_at_origin(origin).own_crate.impl_method_index;
 
     let item_id = &vertex.as_item().expect("not an item").id;
+
     match method_name {
-        CandidateValue::Impossible => Box::new(std::iter::empty()),
+        // The schema allows `is_null` on `Method.name`, but `Impl.method`
+        // only yields named methods. Since the query requires that edge,
+        // no impl can match when `null` is the only candidate.
+        CandidateValue::Impossible | CandidateValue::Single(FieldValue::Null) => {
+            Box::new(std::iter::empty())
+        }
         CandidateValue::Single(value) => {
             let method_name = value.as_str().expect("method name was not a string");
             resolve_impl_based_on_method_name(
@@ -169,6 +175,7 @@ fn resolve_impls_based_on_any_method_name<'a>(
     Box::new(
         method_names
             .into_iter()
+            .filter(|name| !matches!(name, FieldValue::Null))
             .filter_map(move |method_name| {
                 // Use the `impl_index` to find the matching list
                 // of (impl item, method item) tuples, if any.
