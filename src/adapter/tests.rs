@@ -11014,6 +11014,212 @@ fn impl_lookup_by_null_method_name_matches_nothing() {
 }
 
 #[test]
+fn impl_lookup_filters_by_static_and_tagged_trait_paths() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(data, impl_owner_instantiations);
+    let adapter = RustdocAdapter::new(&data, Some(&data));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$baseline"])
+                    impl {
+                        implemented_trait {
+                            trait {
+                                trait_name: name @output
+                                canonical_path {
+                                    path @filter(op: "one_of", value: ["$paths"]) @tag
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        current {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$current"])
+                    impl @fold @transform(op: "count") @output(name: "matching") {
+                        implemented_trait {
+                            trait {
+                                canonical_path {
+                                    path @filter(op: "=", value: ["%path"])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "baseline" => FieldValue::from("View"),
+        "current" => FieldValue::from("Slot"),
+        "paths" => FieldValue::from(vec![
+            vec!["core", "cmp", "PartialEq"],
+            vec!["impl_owner_instantiations", "DecodeFixed"],
+            // `View` implements `core::clone::Clone`. Neither path below should match it.
+            vec!["core", "cmp", "Clone"],
+            vec!["core", "clone"],
+            // A repeated path must not produce the same impl twice.
+            vec!["core", "cmp", "PartialEq"],
+        ]),
+    };
+
+    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        trait_name: String,
+        matching: u64,
+    }
+
+    let mut results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to compare trait impls by canonical path")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    results.sort_unstable();
+    assert_eq!(
+        results,
+        [
+            Output {
+                trait_name: "DecodeFixed".into(),
+                matching: 4,
+            },
+            Output {
+                trait_name: "PartialEq".into(),
+                matching: 0,
+            },
+        ]
+    );
+
+    // Trustfall reapplies both filters, so the rows alone would also pass if
+    // the adapter returned every impl. In this query the only edge from
+    // `ImplOwner` is `impl`. Expect one `DecodeFixed` and one `PartialEq`
+    // impl on `View`, then four `DecodeFixed` impls on `Slot`.
+    let impls: u32 = traced
+        .finish()
+        .calls
+        .iter()
+        .filter_map(|(call, summary)| match call {
+            FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "ImplOwner" => {
+                Some(summary.count())
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(impls, 6);
+}
+
+#[test]
+fn optional_implemented_trait_keeps_inherent_impls_despite_trait_path_filter() {
+    get_test_data!(data, method_lookup_optimization);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                name @filter(op: "=", value: ["$owner"])
+                impl {
+                    implemented_trait @optional {
+                        trait {
+                            canonical_path {
+                                path @filter(op: "=", value: ["$path"]) @output
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let path = vec!["method_lookup_optimization".into(), "ReadFrom".into()];
+    let variables = btreemap! {
+        "owner" => FieldValue::from("MultiMethodOwner"),
+        "path" => FieldValue::from(path.clone()),
+    };
+
+    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        path: Option<Vec<String>>,
+    }
+
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to query optional implemented traits")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+    assert_eq!(
+        results,
+        [Output { path: None }, Output { path: Some(path) }]
+    );
+}
+
+/// An inherent impl has no `implemented_trait`, so the optional edge never
+/// sets `%path`. Trustfall ignores filters that refer to an absent tag.
+#[test]
+fn missing_trait_path_tag_does_not_restrict_impl_lookup() {
+    get_test_data!(data, method_lookup_optimization);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on ImplOwner {
+                name @filter(op: "=", value: ["$owner"])
+                inherent_impl {
+                    implemented_trait @optional {
+                        trait {
+                            canonical_path {
+                                path @tag
+                            }
+                        }
+                    }
+                }
+                impl {
+                    implemented_trait {
+                        trait {
+                            name @filter(op: "=", value: ["$trait"])
+                            canonical_path {
+                                path @filter(op: "=", value: ["%path"]) @output
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let paths: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "owner" => "MultiMethodOwner", "trait" => "ReadFrom" },
+    )
+    .expect("failed to query impls with a missing path tag")
+    .map(|row| row["path"].clone())
+    .collect();
+
+    let expected = FieldValue::from(vec!["method_lookup_optimization", "ReadFrom"]);
+    assert_eq!(paths, [expected]);
+}
+
+#[test]
 fn generic_param_positions() {
     get_test_data!(data, generic_param_positions);
     let adapter = RustdocAdapter::new(&data, None);
@@ -12390,6 +12596,46 @@ fn drop_trait() {
     ];
 
     similar_asserts::assert_eq!(expected_results, results);
+}
+
+/// Filtering by the built-in `Drop` path can skip the local impl before
+/// traversing `ImplementedTrait.trait`. Matching the local path checks
+/// that this edge resolves `shadow::Drop` to its own definition.
+#[test]
+fn impl_lookup_by_trait_path_finds_local_drop() {
+    get_test_data!(data, drop_trait);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on ImplOwner {
+                name @output
+                impl {
+                    implemented_trait {
+                        trait {
+                            canonical_path {
+                                path @filter(op: "=", value: ["$local_drop"])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! { "local_drop" => vec!["drop_trait", "shadow", "Drop"] };
+    let owners: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to query the local Drop impl")
+    .map(|row| row["name"].clone())
+    .collect();
+    assert_eq!(owners, [FieldValue::from("ShadowDropEnum")]);
 }
 
 /// Built-in supertraits expose all three sealing properties: `Sized` is sealed,
