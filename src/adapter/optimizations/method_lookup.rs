@@ -75,7 +75,11 @@ fn resolve_method_from_candidate_value<'a>(
     // so inspect the impl's methods directly.
     let owner_id = indexed_crate.impl_owner_index.get(impl_id);
     match (method_name, owner_id) {
-        (CandidateValue::Impossible, _) => Box::new(std::iter::empty()),
+        // The schema allows `is_null` on `Method.name`. Both the index and
+        // the scan of an unlisted impl skip items without names.
+        (CandidateValue::Impossible | CandidateValue::Single(FieldValue::Null), _) => {
+            Box::new(std::iter::empty())
+        }
         (CandidateValue::Single(name), Some(impl_owner_id)) => {
             let method_name = name.as_str().expect("method name was not a string");
             resolve_impl_method_by_name(
@@ -88,17 +92,26 @@ fn resolve_method_from_candidate_value<'a>(
             )
         }
         (CandidateValue::Multiple(names), Some(impl_owner_id)) => {
-            Box::new(names.into_iter().flat_map(move |name| {
-                let method_name = name.as_str().expect("method name was not a string");
-                resolve_impl_method_by_name(
+            // `one_of` tests membership. Repeating a name must not emit the method twice.
+            let mut seen: HashSet<_> = Default::default();
+            let methods = names.into_iter().filter_map(move |name| {
+                if matches!(name, FieldValue::Null) {
+                    return None;
+                }
+                let method_name = name.as_arc_str().expect("method name was not a string");
+                if !seen.insert(method_name.clone()) {
+                    return None;
+                }
+                Some(resolve_impl_method_by_name(
                     origin,
                     impl_index,
                     item_index,
                     impl_owner_id,
                     impl_id,
                     method_name,
-                )
-            }))
+                ))
+            });
+            Box::new(methods.flatten())
         }
         _ => resolve_methods_slow_path(
             impl_item,
