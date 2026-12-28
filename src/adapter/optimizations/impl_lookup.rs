@@ -1,4 +1,6 @@
-use rustdoc_types::{Id, Item};
+use std::{borrow::Borrow, rc::Rc};
+
+use rustdoc_types::{Id, Impl, Item};
 use trustfall::{
     FieldValue,
     provider::{
@@ -27,64 +29,74 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
         _ => unreachable!("unexpected edge name: {edge_name}"),
     };
 
-    // Check if the `method` edge is used in a mandatory fashion at the destination.
-    if let Some(method_vertex_info) = resolve_info
-        .destination()
-        .first_mandatory_edge("method")
-        .as_ref()
-        .map(|e| e.destination())
-    {
-        // Try to use information about the `method` vertex to speed up the query.
-        resolve_owner_impl_based_on_method_info(
-            adapter,
-            contexts,
-            inherent_impls_only,
-            method_vertex_info,
-        )
-    } else {
-        // We don't seem to be looking up methods. No fast path available.
-        resolve_neighbors_with(contexts, move |vertex| {
-            resolve_owner_impl_slow_path(vertex, adapter, inherent_impls_only)
-        })
-    }
-}
+    let destination = resolve_info.destination();
 
-fn resolve_owner_impl_based_on_method_info<'a, V: AsVertex<Vertex<'a>> + 'a>(
-    adapter: &'a RustdocAdapter<'a>,
-    contexts: ContextIterator<'a, V>,
-    inherent_impls_only: bool,
-    method_vertex_info: &impl VertexInfo,
-) -> ContextOutcomeIterator<'a, V, VertexIterator<'a, Vertex<'a>>> {
-    // Is the method's `name` property required to be some value, either statically or dynamically?
-    // If so, we can use an index to look up a specific item directly.
-    //
-    // There's no advantage in our implementation between knowing values
-    // statically vs dynamically, so we check the dynamic case first since
-    // it might be more specific.
-    if let Some(resolver) = method_vertex_info.dynamically_required_property("name") {
-        resolver.resolve_with(&adapter, contexts, move |vertex, candidate| {
-            resolve_impl_based_on_method_name_candidate(
-                vertex,
-                adapter,
-                inherent_impls_only,
-                candidate,
-            )
-        })
-    } else if let Some(candidate) = method_vertex_info.statically_required_property("name") {
-        resolve_neighbors_with(contexts, move |vertex| {
-            resolve_impl_based_on_method_name_candidate(
-                vertex,
-                adapter,
-                inherent_impls_only,
-                candidate.clone(),
-            )
-        })
-    } else {
-        // The methods are not looked up by name. None of the fast paths are available.
-        resolve_neighbors_with(contexts, move |vertex| {
-            resolve_owner_impl_slow_path(vertex, adapter, inherent_impls_only)
-        })
+    // Check if the `method` edge is used in a mandatory fashion at the destination.
+    if let Some(method_edge) = destination.first_mandatory_edge("method") {
+        let method = method_edge.destination();
+
+        // Is the method's `name` property required to be some value, either statically or dynamically?
+        // If so, we can use an index to look up a specific item directly.
+        // We try method filters first because there's no index from trait paths to impls.
+        //
+        // With static lookup keys, we can leave tag filters to Trustfall
+        // instead of resolving a tag for each owner. A tag may still supply
+        // a key when a static filter gives us only a range.
+        if let Some(candidate) = method.statically_required_property("name")
+            && !matches!(candidate, CandidateValue::All | CandidateValue::Range(_))
+        {
+            return resolve_neighbors_with(contexts, move |vertex| {
+                resolve_impl_based_on_method_name_candidate(
+                    vertex,
+                    adapter,
+                    inherent_impls_only,
+                    candidate.clone(),
+                )
+            });
+        } else if let Some(resolver) = method.dynamically_required_property("name") {
+            return resolver.resolve_with(&adapter, contexts, move |vertex, candidate| {
+                resolve_impl_based_on_method_name_candidate(
+                    vertex,
+                    adapter,
+                    inherent_impls_only,
+                    candidate,
+                )
+            });
+        }
     }
+
+    // Look ahead along `implemented_trait -> trait -> canonical_path`
+    // for a `path` filter we can use to narrow the set of impls we return.
+    //
+    // We can require a matching path here only if every edge to it is mandatory.
+    // For example, if `implemented_trait` is optional, a path filter below it
+    // can reject a trait impl but must still let inherent impls through.
+    if !inherent_impls_only
+        && let Some(implemented) = destination.first_mandatory_edge("implemented_trait")
+        && let Some(trait_edge) = implemented.destination().first_mandatory_edge("trait")
+        && let Some(canonical) = trait_edge
+            .destination()
+            .first_mandatory_edge("canonical_path")
+    {
+        let path = canonical.destination();
+        if let Some(candidate) = path.statically_required_property("path")
+            && !matches!(candidate, CandidateValue::All | CandidateValue::Range(_))
+        {
+            // Cloning a static `one_of` candidate would copy the entire list for each owner.
+            let candidate = Rc::new(candidate);
+            return resolve_neighbors_with(contexts, move |vertex| {
+                resolve_impls_by_trait_canonical_path(vertex, adapter, Rc::clone(&candidate))
+            });
+        } else if let Some(resolver) = path.dynamically_required_property("path") {
+            return resolver.resolve_with(&adapter, contexts, move |vertex, candidate| {
+                resolve_impls_by_trait_canonical_path(vertex, adapter, candidate)
+            });
+        }
+    }
+
+    resolve_neighbors_with(contexts, move |vertex| {
+        resolve_owner_impl_slow_path(vertex, adapter, inherent_impls_only)
+    })
 }
 
 fn resolve_impl_based_on_method_name_candidate<'a>(
@@ -206,10 +218,59 @@ fn resolve_impls_based_on_any_method_name<'a>(
     )
 }
 
+/// Return candidate impls for a filter on the implemented trait's `canonical_path`.
+fn resolve_impls_by_trait_canonical_path<'a>(
+    vertex: &Vertex<'a>,
+    adapter: &'a RustdocAdapter<'a>,
+    candidate: impl Borrow<CandidateValue<FieldValue>> + 'a,
+) -> VertexIterator<'a, Vertex<'a>> {
+    if matches!(candidate.borrow(), CandidateValue::Impossible) {
+        return Box::new(std::iter::empty());
+    }
+
+    let paths = &adapter.crate_at_origin(vertex.origin).own_crate.inner.paths;
+    resolve_matching_impls(vertex, adapter, move |imp| {
+        // Even manually inlined traits use rustdoc's trait ID for `canonical_path`.
+        // A path match alone doesn't guarantee a trait definition exists.
+        // Trustfall still checks that when it follows `ImplementedTrait.trait`.
+        let Some(summary) = imp.trait_.as_ref().and_then(|t| paths.get(&t.id)) else {
+            return false;
+        };
+
+        match candidate.borrow() {
+            CandidateValue::Single(path) => trait_path_matches(path, &summary.path),
+            CandidateValue::Multiple(paths) => paths
+                .iter()
+                .any(|path| trait_path_matches(path, &summary.path)),
+            // Leave ranges to Trustfall. A tag from an absent optional edge
+            // can yield a range that admits every path.
+            _ => true,
+        }
+    })
+}
+
+fn trait_path_matches(candidate: &FieldValue, path: &[String]) -> bool {
+    let parts = candidate.as_slice().expect("Path.path was not a list");
+    parts.len() == path.len()
+        && parts.iter().zip(path).all(|(part, name)| {
+            part.as_str().expect("Path.path component was not a string") == name
+        })
+}
+
 fn resolve_owner_impl_slow_path<'a>(
     vertex: &Vertex<'a>,
     adapter: &'a RustdocAdapter<'a>,
     inherent_impls_only: bool,
+) -> VertexIterator<'a, Vertex<'a>> {
+    resolve_matching_impls(vertex, adapter, move |imp| {
+        !inherent_impls_only || imp.trait_.is_none()
+    })
+}
+
+fn resolve_matching_impls<'a>(
+    vertex: &Vertex<'a>,
+    adapter: &'a RustdocAdapter<'a>,
+    include: impl Fn(&Impl) -> bool + 'a,
 ) -> VertexIterator<'a, Vertex<'a>> {
     let origin = vertex.origin;
     let item_index = &adapter.crate_at_origin(origin).own_crate.inner.index;
@@ -228,7 +289,7 @@ fn resolve_owner_impl_slow_path<'a>(
         let next_item = item_index.get(item_id);
         next_item.and_then(|next_item| match &next_item.inner {
             rustdoc_types::ItemEnum::Impl(imp) => {
-                if !inherent_impls_only || imp.trait_.is_none() {
+                if include(imp) {
                     Some(origin.make_item_vertex(next_item))
                 } else {
                     None
