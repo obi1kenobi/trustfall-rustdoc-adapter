@@ -93,26 +93,16 @@ fn resolve_method_from_candidate_value<'a>(
             )
         }
         (CandidateValue::Multiple(names), Some(impl_owner_id)) => {
-            // `one_of` tests membership. Repeating a name must not emit the method twice.
-            let mut seen: HashSet<_> = Default::default();
-            let methods = names.into_iter().filter_map(move |name| {
-                if matches!(name, FieldValue::Null) {
-                    return None;
-                }
-                let method_name = name.as_arc_str().expect("method name was not a string");
-                if !seen.insert(method_name.clone()) {
-                    return None;
-                }
-                Some(resolve_impl_method_by_name(
+            Box::new(super::distinct_non_null_names(names).flat_map(move |name| {
+                resolve_impl_method_by_name(
                     origin,
                     impl_index,
                     item_index,
                     impl_owner_id,
                     impl_id,
-                    method_name,
-                ))
-            });
-            Box::new(methods.flatten())
+                    &name,
+                )
+            }))
         }
         _ => resolve_methods_slow_path(
             impl_item,

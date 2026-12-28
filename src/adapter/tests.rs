@@ -2802,6 +2802,186 @@ fn function_export_name() {
 }
 
 #[test]
+fn function_lookup_by_null_export_name() {
+    get_test_data!(data, function_export_name);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @output
+                export_name @filter(op: "is_null")
+            }
+        }
+    }
+}
+"#;
+    let names: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        BTreeMap::<String, FieldValue>::new(),
+    )
+    .expect("failed to query functions without an export name")
+    .map(|row| row["name"].clone())
+    .collect();
+
+    assert_eq!(names, [FieldValue::from("mangled")]);
+}
+
+#[test]
+fn function_lookup_by_export_names_including_null() {
+    get_test_data!(data, function_export_name);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @output
+                export_name @filter(op: "one_of", value: ["$names"]) @output
+            }
+        }
+    }
+}
+"#;
+    let names = vec![Some("private_renamed"), None];
+
+    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        name: String,
+        export_name: Option<String>,
+    }
+
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "names" => names },
+    )
+    .expect("failed to query functions by export name")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+    assert_eq!(
+        results,
+        [
+            Output {
+                name: "mangled".into(),
+                export_name: None,
+            },
+            Output {
+                name: "private_export_name".into(),
+                export_name: Some("private_renamed".into()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn function_lookup_ignores_duplicate_export_names() {
+    get_test_data!(data, function_export_name);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @output
+                export_name @filter(op: "one_of", value: ["$names"])
+            }
+        }
+    }
+}
+"#;
+    let names = vec!["renamed", "private_renamed", "renamed"];
+
+    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        name: String,
+    }
+
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "names" => names },
+    )
+    .expect("failed to query functions by export name")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+    assert_eq!(
+        results,
+        [
+            Output {
+                name: "example_export_name".into(),
+            },
+            Output {
+                name: "private_export_name".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn crate_item_lookup_by_single_export_name_excludes_associated_functions() {
+    get_test_data!(data, ffi_exported_functions);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @output
+                export_name @filter(op: "=", value: ["$name"])
+            }
+        }
+    }
+}
+"#;
+    let mut rows = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "name" => "assoc_exported" },
+    )
+    .expect("failed to query a free function by export name");
+    assert_eq!(rows.next(), None);
+}
+
+#[test]
+fn crate_item_lookup_by_multiple_export_names_excludes_associated_functions_and_methods() {
+    get_test_data!(data, ffi_exported_functions);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @output
+                export_name @filter(op: "one_of", value: ["$names"])
+            }
+        }
+    }
+}
+"#;
+    let names = vec!["assoc_exported", "exported", "method"];
+    let results: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "names" => names },
+    )
+    .expect("failed to query exported free functions")
+    .map(|row| row["name"].clone())
+    .collect();
+
+    assert_eq!(results, [FieldValue::from("top_level_export_name_fn")]);
+}
+
+#[test]
 fn importable_paths() {
     get_test_data!(data, importable_paths);
     let adapter = RustdocAdapter::new(&data, None);
@@ -11889,6 +12069,88 @@ fn enum_variant_name_resolution_static() {
     expected_results.sort_unstable();
 
     similar_asserts::assert_eq!(expected_results, results);
+}
+
+#[test]
+fn variant_lookup_by_null_name_matches_nothing() {
+    get_test_data!(data, enum_variants_position);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Enum {
+                variant {
+                    name @filter(op: "is_null") @output
+                }
+            }
+        }
+    }
+}
+"#;
+    let mut rows = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        BTreeMap::<String, FieldValue>::new(),
+    )
+    .expect("failed to query variants by null name");
+    assert_eq!(rows.next(), None);
+}
+
+#[test]
+fn variant_lookup_ignores_null_and_duplicate_names_per_enum() {
+    get_test_data!(data, enum_variant_imports);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Enum {
+                enum_name: name @output
+                variant {
+                    name @filter(op: "one_of", value: ["$names"]) @output
+                }
+            }
+        }
+    }
+}
+"#;
+    let names = vec![Some("Red"), None, Some("Cyan"), Some("Red")];
+
+    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        enum_name: String,
+        name: String,
+    }
+
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "names" => names },
+    )
+    .expect("failed to query enum variants by name")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+    assert_eq!(
+        results,
+        [
+            Output {
+                enum_name: "Colors".into(),
+                name: "Red".into(),
+            },
+            Output {
+                enum_name: "Primary".into(),
+                name: "Red".into(),
+            },
+            Output {
+                enum_name: "Secondary".into(),
+                name: "Cyan".into(),
+            },
+        ]
+    );
 }
 
 #[test]
