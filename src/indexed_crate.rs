@@ -241,7 +241,7 @@ pub struct IndexedCrate<'a> {
     /// used by the standard library) when determining the public API.
     pub(crate) stability_policy: PublicApiStabilityPolicy,
 
-    /// index: importable name (in any namespace) -> list of items under that name
+    /// index: importable name (in any namespace) -> list of distinct items under that name
     pub(crate) imports_index: HashMap<Path<'a>, Vec<&'a Item>>,
 
     /// index: item ID -> bit flags recording yes-no indicators for various item states
@@ -610,10 +610,20 @@ fn import_entries<'a>(
 ) -> impl Iterator<Item = (Path<'a>, &'a Item)> {
     // `imports_index` serves queries for items importable by path.
     // An `impl` cannot be imported directly.
-    let paths = match item.inner {
+    let mut paths = match item.inner {
         ItemEnum::Impl(..) => Vec::new(),
         _ => paths,
     };
+
+    // A public type alias can name a unit struct while a glob exports
+    // its constructor under the same name. Both routes share an index key
+    // even if only the alias is `#[doc(hidden)]`.
+    //
+    // Indexing both would make `Crate.item` return the struct twice
+    // in a single-path lookup. `VisibilityTracker` still supplies both
+    // paths to the `importable_path` edge, each with its own modifiers.
+    paths.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    paths.dedup_by(|a, b| a.path == b.path);
     paths.into_iter().map(move |p| (p.path, item))
 }
 
