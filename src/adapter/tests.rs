@@ -10782,6 +10782,61 @@ fn item_lookup_by_path_optimization() {
     similar_asserts::assert_eq!(expected_results, results);
 }
 
+/// The struct has two paths spelled `exports::Shared`. Visiting it once
+/// should yield one row for each path, with its own modifiers.
+#[test]
+fn item_lookup_by_single_importable_path_visits_each_item_once() {
+    get_test_data!(data, item_lookup_optimization);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                importable_path {
+                    path @filter(op: "=", value: ["$path"])
+                    doc_hidden @output
+                    public_api @output
+                }
+            }
+        }
+    }
+}
+"#;
+
+    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        doc_hidden: bool,
+        public_api: bool,
+    }
+
+    let path = vec!["item_lookup_optimization", "exports", "Shared"];
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "path" => path },
+    )
+    .expect("failed to query a struct by importable path")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+
+    similar_asserts::assert_eq!(
+        vec![
+            Output {
+                doc_hidden: false,
+                public_api: true,
+            },
+            Output {
+                doc_hidden: true,
+                public_api: false,
+            },
+        ],
+        results
+    );
+}
+
 #[test]
 fn item_lookup_by_multiple_importable_paths_visits_each_item_once() {
     get_test_data!(data, item_lookup_optimization);
