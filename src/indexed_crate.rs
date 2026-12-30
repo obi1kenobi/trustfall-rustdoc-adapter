@@ -392,10 +392,10 @@ impl<'a> PubItemKindIndex<'a> {
 
 fn group_by_key<K: Eq + std::hash::Hash, V>(
     entries: impl Iterator<Item = (K, V)>,
+    key_capacity: usize,
 ) -> HashMap<K, Vec<V>> {
-    // We could use Iterator::size_hint here to preallocate some space, but we couldn't measure
-    // a perf inprovement from that.
-    let mut grouped: HashMap<K, Vec<V>> = HashMap::default();
+    // Reserving based on `entries.size_hint()` gave no measurable speedup.
+    let mut grouped: HashMap<K, Vec<V>> = HashMap::with_capacity(key_capacity);
     for (key, value) in entries {
         match grouped.entry(key) {
             Entry::Occupied(mut entry) => entry.get_mut().push(value),
@@ -492,16 +492,21 @@ fn build_impl_method_index<'a>(
     // Collect batches to build one map without repeatedly rehashing entries
     // as partial maps merge.
     #[cfg(feature = "rayon")]
-    let entries = index
-        .par_iter()
-        .flat_map_iter(methods)
-        .collect_vec_list()
-        .into_iter()
-        .flatten();
-    #[cfg(not(feature = "rayon"))]
-    let entries = index.iter().flat_map(methods);
+    {
+        let batches = index.par_iter().flat_map_iter(methods).collect_vec_list();
 
-    group_by_key(entries)
+        // We can't rely on `flatten().size_hint()` for the total entry count.
+        // Sum the batch lengths first so the map won't need to grow during insertion.
+        //
+        // Methods with the same owner and name share a key across impls,
+        // so the map may reserve more slots than it needs.
+        let capacity = batches.iter().map(Vec::len).sum();
+        group_by_key(batches.into_iter().flatten(), capacity)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        group_by_key(index.iter().flat_map(methods), 0)
+    }
 }
 
 #[cfg(not(feature = "rayon"))]
@@ -562,7 +567,7 @@ fn build_imports_and_flags<'a>(
             .unzip();
 
         let (imports, ()) = join(
-            || group_by_key(imports.into_iter().flatten()),
+            || group_by_key(imports.into_iter().flatten(), 0),
             || {
                 // A required method can mention a type processed by another worker.
                 // Apply every update before checking trait sealing.
@@ -598,7 +603,7 @@ fn build_imports_and_flags<'a>(
                 );
                 import_entries(item, paths)
             });
-        let imports = group_by_key(imports);
+        let imports = group_by_key(imports, 0);
         sealed_trait::compute_trait_flags(&crate_.index, flags, stability_policy);
         imports
     }
