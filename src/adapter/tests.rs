@@ -10908,6 +10908,95 @@ fn item_lookup_by_multiple_importable_paths_visits_each_item_once() {
 }
 
 #[test]
+fn function_lookup_skips_impossible_c_variadic_searches_per_crate() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, reexport);
+    get_test_data!(current, c_variadic);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+
+    // Requiring `importable_path` makes the adapter scan public functions.
+    // Filtering by a specific `path` or `export_name` would bypass that scan.
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item @fold @transform(op: "count") @output(name: "baseline_variadic") {
+                ... on Function {
+                    c_variadic @filter(op: "=", value: ["$true"])
+                    importable_path {
+                        public_api @filter(op: "=", value: ["$true"])
+                    }
+                }
+            }
+            item @fold @transform(op: "count") @output(name: "baseline_fixed") {
+                ... on Function {
+                    c_variadic @filter(op: "=", value: ["$false"])
+                    importable_path {
+                        public_api @filter(op: "=", value: ["$true"])
+                    }
+                }
+            }
+        }
+        current {
+            item @fold @transform(op: "count") @output(name: "current_variadic") {
+                ... on Function {
+                    name @filter(op: "=", value: ["$name"])
+                    c_variadic @filter(op: "=", value: ["$true"])
+                    importable_path {
+                        public_api @filter(op: "=", value: ["$true"])
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "true" => FieldValue::Boolean(true),
+        "false" => FieldValue::Boolean(false),
+        "name" => FieldValue::from("defined_named"),
+    };
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        baseline_variadic: u64,
+        baseline_fixed: u64,
+        current_variadic: u64,
+    }
+
+    let results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to look up C-variadic functions")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    // The baseline's only function, `foo`, has two public paths.
+    assert_eq!(
+        results,
+        [Output {
+            baseline_variadic: 0,
+            baseline_fixed: 2,
+            current_variadic: 1,
+        }]
+    );
+
+    // Trustfall would filter out `foo` even if the adapter returned it
+    // for the variadic search. The trace records one `ResolveNeighborsInner` entry
+    // per `Crate.item` edge that yielded at least one item.
+    // Only the two searches with matches should have one.
+    let searches = traced
+        .finish()
+        .calls
+        .keys()
+        .filter(|call| {
+            matches!(call, FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "Crate")
+        })
+        .count();
+    assert_eq!(searches, 2);
+}
+
+#[test]
 fn impl_lookup_by_method_name_optimization() {
     // Any test crate that has `impl` blocks without methods would work for this test.
     get_test_data!(data, associated_consts);
@@ -11246,6 +11335,98 @@ fn impl_lookup_by_null_method_name_matches_nothing() {
     )
     .expect("failed to query impls by null method name");
     assert_eq!(rows.next(), None);
+}
+
+#[test]
+fn impl_lookup_skips_impossible_c_variadic_searches_per_crate() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, method_lookup_optimization);
+    get_test_data!(current, c_variadic);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$baseline_owner"])
+                    inherent_impl @fold @transform(op: "count") @output(name: "baseline_variadic") {
+                        method {
+                            c_variadic @filter(op: "=", value: ["$true"])
+                        }
+                    }
+                    inherent_impl @fold @transform(op: "count") @output(name: "baseline_fixed") {
+                        method {
+                            c_variadic @filter(op: "=", value: ["$false"])
+                        }
+                    }
+                }
+            }
+        }
+        current {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$current_owner"])
+                    inherent_impl @fold @transform(op: "count") @output(name: "current_variadic") {
+                        method {
+                            c_variadic @filter(op: "=", value: ["$true"])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "baseline_owner" => FieldValue::from("MultiMethodOwner"),
+        "current_owner" => FieldValue::from("Variadic"),
+        "true" => FieldValue::Boolean(true),
+        "false" => FieldValue::Boolean(false),
+    };
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        baseline_variadic: u64,
+        baseline_fixed: u64,
+        current_variadic: u64,
+    }
+
+    let results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to look up C-variadic methods")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    assert_eq!(
+        results,
+        [Output {
+            baseline_variadic: 0,
+            baseline_fixed: 2,
+            current_variadic: 2,
+        }]
+    );
+
+    // The folds count matching methods. Trustfall would still report zero
+    // variadic methods on `MultiMethodOwner` if the adapter returned its impl.
+    //
+    // The baseline has no C-variadic functions, so the adapter should skip
+    // that impl for the variadic search. Each of the other two searches
+    // should return one inherent impl containing both matching methods.
+    let impls: u32 = traced
+        .finish()
+        .calls
+        .iter()
+        .filter_map(|(call, summary)| match call {
+            FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "ImplOwner" => {
+                Some(summary.count())
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(impls, 2);
 }
 
 #[test]
