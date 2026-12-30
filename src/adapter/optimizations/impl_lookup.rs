@@ -10,6 +10,7 @@ use trustfall::{
 };
 
 use crate::{
+    IndexedCrate,
     hashtables::{HashMap, HashSet},
     indexed_crate::ImplEntry,
 };
@@ -31,6 +32,7 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
 
     let destination = resolve_info.destination();
     let mut requires_c_variadic_method = false;
+    let mut requires_exported_method = false;
 
     // Check if the `method` edge is used in a mandatory fashion at the destination.
     if let Some(method_edge) = destination.first_mandatory_edge("method") {
@@ -69,6 +71,12 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
             method.statically_required_property("c_variadic"),
             Some(CandidateValue::Single(FieldValue::Boolean(true)))
         );
+        requires_exported_method = match method.statically_required_property("export_name") {
+            Some(CandidateValue::Single(name)) => name != FieldValue::Null,
+            Some(CandidateValue::Multiple(names)) => !names.contains(&FieldValue::Null),
+            Some(CandidateValue::Range(range)) => !range.null_included(),
+            _ => false,
+        };
     }
 
     // Look ahead along `implemented_trait -> trait -> canonical_path`
@@ -101,19 +109,21 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
     }
 
     resolve_neighbors_with(contexts, move |vertex| {
+        let indexed_crate = &adapter.crate_at_origin(vertex.origin).own_crate;
+
         // `Impl.method` gets both explicit methods and inherited trait defaults
-        // from function items in the owner's rustdoc index. If none are C-variadic,
-        // no impl can satisfy a filter that requires a C-variadic method.
-        if requires_c_variadic_method
-            && !adapter
-                .crate_at_origin(vertex.origin)
-                .own_crate
-                .has_c_variadic_functions
+        // from function items in the owner's rustdoc index.
+        //
+        // If the query requires methods with export names but the crate has none,
+        // or if it requires methods with C-variadic signatures but the crate has none,
+        // we know there will be no matches and can short-circuit.
+        if (requires_c_variadic_method && !indexed_crate.has_c_variadic_functions)
+            || (requires_exported_method && indexed_crate.export_name_index.is_empty())
         {
             return Box::new(std::iter::empty());
         }
 
-        resolve_owner_impl_slow_path(vertex, adapter, inherent_impls_only)
+        resolve_owner_impl_slow_path(vertex, indexed_crate, inherent_impls_only)
     })
 }
 
@@ -124,7 +134,8 @@ fn resolve_impl_based_on_method_name_candidate<'a>(
     method_name: CandidateValue<FieldValue>,
 ) -> VertexIterator<'a, Vertex<'a>> {
     let origin = vertex.origin;
-    let impl_index = &adapter.crate_at_origin(origin).own_crate.impl_method_index;
+    let indexed_crate = &adapter.crate_at_origin(origin).own_crate;
+    let impl_index = &indexed_crate.impl_method_index;
 
     let item_id = &vertex.as_item().expect("not an item").id;
 
@@ -154,7 +165,7 @@ fn resolve_impl_based_on_method_name_candidate<'a>(
         ),
         _ => {
             // fall through to slow path
-            resolve_owner_impl_slow_path(vertex, adapter, inherent_impls_only)
+            resolve_owner_impl_slow_path(vertex, indexed_crate, inherent_impls_only)
         }
     }
 }
@@ -246,8 +257,9 @@ fn resolve_impls_by_trait_canonical_path<'a>(
         return Box::new(std::iter::empty());
     }
 
-    let paths = &adapter.crate_at_origin(vertex.origin).own_crate.inner.paths;
-    resolve_matching_impls(vertex, adapter, move |imp| {
+    let indexed_crate = &adapter.crate_at_origin(vertex.origin).own_crate;
+    let paths = &indexed_crate.inner.paths;
+    resolve_matching_impls(vertex, indexed_crate, move |imp| {
         // Even manually inlined traits use rustdoc's trait ID for `canonical_path`.
         // A path match alone doesn't guarantee a trait definition exists.
         // Trustfall still checks that when it follows `ImplementedTrait.trait`.
@@ -277,21 +289,21 @@ fn trait_path_matches(candidate: &FieldValue, path: &[String]) -> bool {
 
 fn resolve_owner_impl_slow_path<'a>(
     vertex: &Vertex<'a>,
-    adapter: &'a RustdocAdapter<'a>,
+    indexed_crate: &'a IndexedCrate<'a>,
     inherent_impls_only: bool,
 ) -> VertexIterator<'a, Vertex<'a>> {
-    resolve_matching_impls(vertex, adapter, move |imp| {
+    resolve_matching_impls(vertex, indexed_crate, move |imp| {
         !inherent_impls_only || imp.trait_.is_none()
     })
 }
 
 fn resolve_matching_impls<'a>(
     vertex: &Vertex<'a>,
-    adapter: &'a RustdocAdapter<'a>,
+    indexed_crate: &'a IndexedCrate<'a>,
     include: impl Fn(&Impl) -> bool + 'a,
 ) -> VertexIterator<'a, Vertex<'a>> {
     let origin = vertex.origin;
-    let item_index = &adapter.crate_at_origin(origin).own_crate.inner.index;
+    let item_index = &indexed_crate.inner.index;
 
     // Get the IDs of all the impl blocks.
     // Relies on the fact that only structs, enums, and unions can have impls,
