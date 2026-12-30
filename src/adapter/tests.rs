@@ -2802,6 +2802,78 @@ fn function_export_name() {
 }
 
 #[test]
+fn function_lookup_skips_export_searches_in_crates_without_exports() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, reexport);
+    get_test_data!(current, ffi_exported_functions);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item @fold @transform(op: "count") @output(name: "baseline_exported") {
+                ... on Function {
+                    export_name @filter(op: "is_not_null")
+                }
+            }
+            item @fold @transform(op: "count") @output(name: "baseline_unexported") {
+                ... on Function {
+                    export_name @filter(op: "is_null")
+                }
+            }
+        }
+        current {
+            item @fold @transform(op: "count") @output(name: "current_exported") {
+                ... on Function {
+                    export_name @filter(op: "is_not_null")
+                }
+            }
+        }
+    }
+}
+"#;
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        baseline_exported: u64,
+        baseline_unexported: u64,
+        current_exported: u64,
+    }
+
+    let results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        traced.clone(),
+        query,
+        BTreeMap::<String, FieldValue>::new(),
+    )
+    .expect("failed to query function export names")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    assert_eq!(
+        results,
+        [Output {
+            baseline_exported: 0,
+            baseline_unexported: 1,
+            current_exported: 2,
+        }]
+    );
+
+    // Trustfall would discard unexported functions after a full scan.
+    // Each `Crate.item` edge that yields an item adds one `ResolveNeighborsInner`
+    // entry to the trace, so only the two searches with matches should appear here.
+    let searches = traced
+        .finish()
+        .calls
+        .keys()
+        .filter(|call| {
+            matches!(call, FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "Crate")
+        })
+        .count();
+    assert_eq!(searches, 2);
+}
+
+#[test]
 fn function_lookup_by_null_export_name() {
     get_test_data!(data, function_export_name);
     let adapter = RustdocAdapter::new(&data, None);
@@ -11415,6 +11487,177 @@ fn impl_lookup_skips_impossible_c_variadic_searches_per_crate() {
     // The baseline has no C-variadic functions, so the adapter should skip
     // that impl for the variadic search. Each of the other two searches
     // should return one inherent impl containing both matching methods.
+    let impls: u32 = traced
+        .finish()
+        .calls
+        .iter()
+        .filter_map(|(call, summary)| match call {
+            FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "ImplOwner" => {
+                Some(summary.count())
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(impls, 2);
+}
+
+#[test]
+fn impl_lookup_skips_export_searches_in_crates_without_exports() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(data, function_has_body);
+    let adapter = RustdocAdapter::new(&data, None);
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on ImplOwner {
+                name @filter(op: "=", value: ["$owner"])
+                inherent_impl @fold @transform(op: "count") @output(name: "exported") {
+                    method {
+                        export_name @filter(op: "is_not_null")
+                    }
+                }
+                inherent_impl @fold @transform(op: "count") @output(name: "unexported") {
+                    method {
+                        export_name @filter(op: "is_null")
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        exported: u64,
+        unexported: u64,
+    }
+
+    let results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        traced.clone(),
+        query,
+        btreemap! { "owner" => "Foo" },
+    )
+    .expect("failed to query method export names")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    assert_eq!(
+        results,
+        [Output {
+            exported: 0,
+            unexported: 1,
+        }]
+    );
+
+    // Trustfall would still report zero exported methods if the adapter
+    // returned `impl Foo` for both searches. Only `is_null` should visit it.
+    let impls: u32 = traced
+        .finish()
+        .calls
+        .iter()
+        .filter_map(|(call, summary)| match call {
+            FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "ImplOwner" => {
+                Some(summary.count())
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(impls, 1);
+}
+
+#[test]
+fn impl_lookup_by_method_export_name_candidates() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, function_has_body);
+    get_test_data!(current, ffi_exported_functions);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$foo"])
+                    inherent_impl @fold @transform(op: "count") @output(name: "single") {
+                        method {
+                            export_name @filter(op: "=", value: ["$name"])
+                        }
+                    }
+                    inherent_impl @fold @transform(op: "count") @output(name: "multiple") {
+                        method {
+                            export_name @filter(op: "one_of", value: ["$names"])
+                        }
+                    }
+                    inherent_impl @fold @transform(op: "count") @output(name: "nullable") {
+                        method {
+                            export_name @filter(op: "one_of", value: ["$nullable_names"])
+                        }
+                    }
+                }
+            }
+        }
+        current {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$example"])
+                    inherent_impl {
+                        method {
+                            export_name @filter(op: "one_of", value: ["$names"]) @output
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "foo" => FieldValue::from("Foo"),
+        "example" => FieldValue::from("Example"),
+        "name" => FieldValue::from("associated_fn"),
+        "names" => FieldValue::from(vec!["associated_fn", "assoc_exported"]),
+        "nullable_names" => FieldValue::from(vec![FieldValue::Null, FieldValue::from("associated_fn")]),
+    };
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+    struct Output {
+        single: u64,
+        multiple: u64,
+        nullable: u64,
+        export_name: String,
+    }
+
+    let mut results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to query methods by export name")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    results.sort_unstable();
+    assert_eq!(
+        results,
+        [
+            Output {
+                single: 0,
+                multiple: 0,
+                nullable: 1,
+                export_name: "assoc_exported".into(),
+            },
+            Output {
+                single: 0,
+                multiple: 0,
+                nullable: 1,
+                export_name: "associated_fn".into(),
+            },
+        ]
+    );
+
+    // Only the list containing `null` can match the unexported method on `Foo`.
+    // The two matching exports on `Example` belong to a single impl.
     let impls: u32 = traced
         .finish()
         .calls
