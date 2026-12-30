@@ -30,6 +30,7 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
     };
 
     let destination = resolve_info.destination();
+    let mut requires_c_variadic_method = false;
 
     // Check if the `method` edge is used in a mandatory fashion at the destination.
     if let Some(method_edge) = destination.first_mandatory_edge("method") {
@@ -37,7 +38,7 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
 
         // Is the method's `name` property required to be some value, either statically or dynamically?
         // If so, we can use an index to look up a specific item directly.
-        // We try method filters first because there's no index from trait paths to impls.
+        // We try method name filters first because there's no index from trait paths to impls.
         //
         // With static lookup keys, we can leave tag filters to Trustfall
         // instead of resolving a tag for each owner. A tag may still supply
@@ -63,6 +64,11 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
                 )
             });
         }
+
+        requires_c_variadic_method = matches!(
+            method.statically_required_property("c_variadic"),
+            Some(CandidateValue::Single(FieldValue::Boolean(true)))
+        );
     }
 
     // Look ahead along `implemented_trait -> trait -> canonical_path`
@@ -95,6 +101,18 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
     }
 
     resolve_neighbors_with(contexts, move |vertex| {
+        // `Impl.method` gets both explicit methods and inherited trait defaults
+        // from function items in the owner's rustdoc index. If none are C-variadic,
+        // no impl can satisfy a filter that requires a C-variadic method.
+        if requires_c_variadic_method
+            && !adapter
+                .crate_at_origin(vertex.origin)
+                .own_crate
+                .has_c_variadic_functions
+        {
+            return Box::new(std::iter::empty());
+        }
+
         resolve_owner_impl_slow_path(vertex, adapter, inherent_impls_only)
     })
 }

@@ -266,9 +266,17 @@ pub struct IndexedCrate<'a> {
     /// so either owner yields the same methods for that impl.
     pub(crate) impl_owner_index: HashMap<Id, Id>,
 
-    /// index: function export name (`#[no_mangle]` or `#[export_name = "..."]` attribute)
-    /// -> function item with that export name; exported symbol names must be unique.
+    /// index: export name -> function or static with that name.
+    /// Export names come from `#[no_mangle]` or `#[export_name = "..."]`.
+    /// During code generation, `rustc` rejects duplicate symbol names within a crate.
     pub(crate) export_name_index: HashMap<&'a str, &'a Item>,
+
+    /// Whether any function in rustdoc's index is C-variadic, even if it has no export name.
+    ///
+    /// This is relatively esoteric functionality that most crates don't use.
+    /// Having this flag allows us to quickly short-circuit lints for C-variadic functions
+    /// in crates that have none of them.
+    pub(crate) has_c_variadic_functions: bool,
 
     /// index: kind of public top-level item -> `IndexMap<Id, &'a Item>` of that kind
     pub(crate) pub_item_kind_index: PubItemKindIndex<'a>,
@@ -697,7 +705,7 @@ impl<'a> IndexedCrate<'a> {
         let build_traits_and_exports = || {
             join(
                 || create_manually_inlined_builtin_traits(crate_),
-                || build_export_name_index(&crate_.index),
+                || index_exports_and_check_c_variadics(&crate_.index),
             )
         };
 
@@ -710,8 +718,8 @@ impl<'a> IndexedCrate<'a> {
         let (owned_function_ids, pub_item_kind_index) = item_kinds;
         let (variant_name_index, variant_owner_index) = variants;
         let (impl_owner_index, impl_method_index) = impls;
-        let ((manually_inlined_builtin_traits, sized_trait), export_name_index) =
-            traits_and_exports;
+        let ((manually_inlined_builtin_traits, sized_trait), exports) = traits_and_exports;
+        let (export_name_index, has_c_variadic_functions) = exports;
 
         // Supply sealing metadata for built-in traits whose definitions are absent.
         // Full definitions, including compiler-provided size traits, were analyzed above.
@@ -744,6 +752,7 @@ impl<'a> IndexedCrate<'a> {
             impl_owner_index,
             owned_function_ids,
             export_name_index,
+            has_c_variadic_functions,
             variant_name_index,
             variant_owner_index,
             target_features,
@@ -924,20 +933,21 @@ fn build_owned_function_ids<'a>(index: &'a HashMap<Id, Item>) -> HashSet<Id> {
     return index.values().flat_map(functions).collect();
 }
 
-fn build_export_name_index(index: &HashMap<Id, Item>) -> HashMap<&str, &Item> {
-    index
-        .values()
-        .filter_map(|item| {
-            if !matches!(
-                item.inner,
-                rustdoc_types::ItemEnum::Function(..) | rustdoc_types::ItemEnum::Static(..)
-            ) {
-                return None;
-            }
+fn index_exports_and_check_c_variadics(index: &HashMap<Id, Item>) -> (HashMap<&str, &Item>, bool) {
+    let mut exports = HashMap::new();
+    let mut has_c_variadic_functions = false;
+    for item in index.values() {
+        match &item.inner {
+            ItemEnum::Function(function) => has_c_variadic_functions |= function.sig.is_c_variadic,
+            ItemEnum::Static(_) => {}
+            _ => continue,
+        }
 
-            crate::exported_name::item_export_name(item).map(move |name| (name, item))
-        })
-        .collect()
+        if let Some(name) = crate::exported_name::item_export_name(item) {
+            exports.insert(name, item);
+        }
+    }
+    (exports, has_c_variadic_functions)
 }
 
 fn build_variant_name_index(item_index: &HashMap<Id, Item>) -> HashMap<(Id, &str), (&Item, usize)> {

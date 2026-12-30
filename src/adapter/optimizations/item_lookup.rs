@@ -92,9 +92,17 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
         if let Some(item_type) = destination.coerced_to_type().map(|x| x.as_ref()) {
             match item_type {
                 "Function" => {
+                    let requires_c_variadic = matches!(
+                        destination.statically_required_property("c_variadic"),
+                        Some(CandidateValue::Single(FieldValue::Boolean(true)))
+                    );
                     return resolve_neighbors_with(contexts, move |vertex| {
                         let crate_vertex =
                             vertex.as_indexed_crate().expect("vertex was not a Crate");
+                        if requires_c_variadic && !crate_vertex.has_c_variadic_functions {
+                            return Box::new(std::iter::empty());
+                        }
+
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
