@@ -493,6 +493,13 @@ fn resolve_function_by_export_name<'a>(
                 .filter_map(move |name| crate_vertex.export_name_index.get(name.as_ref()).copied());
             resolve_top_level_items(crate_vertex, origin, items)
         }
+        // `is_not_null` yields a range with no endpoint bounds but with null excluded.
+        // Even without a specific name to look up, an empty index rules out every match.
+        CandidateValue::Range(range)
+            if !range.null_included() && crate_vertex.export_name_index.is_empty() =>
+        {
+            Box::new(std::iter::empty())
+        }
         // Functions without an export name have no index entry. When `null`
         // remains a candidate, scan once and let Trustfall apply the entire filter.
         _ => resolve_items_slow_path(crate_vertex, origin),
