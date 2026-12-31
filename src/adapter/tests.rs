@@ -11216,6 +11216,39 @@ fn impl_lookup_by_method_name_optimization() {
     similar_asserts::assert_eq!(expected_results, results);
 }
 
+/// `Crate.item` treats a function as free unless we find its ID in a trait or impl.
+/// Rustdoc gives `Decode::read` and `<String as Decode>::read` distinct IDs.
+/// No struct, enum, or union in this crate lists `impl Decode for String`,
+/// so relying on those lists would leave the impl's `read` in the results.
+///
+/// Keep `read` defined in the impl. If the impl inherited a default from `Decode`,
+/// rustdoc would emit only the trait's `read` and this test would pass
+/// even if we missed the impl.
+#[test]
+fn crate_item_excludes_methods_on_external_self_types() {
+    get_test_data!(data, impl_for_external_type);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Function {
+                name @output @filter(op: "=", value: ["$method"])
+            }
+        }
+    }
+}
+"#;
+    let mut rows = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "method" => "read" },
+    )
+    .expect("failed to query free functions");
+    assert_eq!(rows.next(), None);
+}
+
 #[test]
 fn method_lookup_on_external_self_type() {
     get_test_data!(data, impl_for_external_type);
