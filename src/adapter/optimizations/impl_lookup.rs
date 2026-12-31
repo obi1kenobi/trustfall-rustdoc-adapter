@@ -1,6 +1,6 @@
 use std::{borrow::Borrow, rc::Rc};
 
-use rustdoc_types::{Id, Impl, Item};
+use rustdoc_types::{Id, Impl, Item, ItemEnum};
 use trustfall::{
     FieldValue,
     provider::{
@@ -123,7 +123,7 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
             return Box::new(std::iter::empty());
         }
 
-        resolve_owner_impl_slow_path(vertex, indexed_crate, inherent_impls_only)
+        resolve_all_impls(vertex, indexed_crate, inherent_impls_only)
     })
 }
 
@@ -163,10 +163,7 @@ fn resolve_impl_based_on_method_name_candidate<'a>(
             item_id,
             values,
         ),
-        _ => {
-            // fall through to slow path
-            resolve_owner_impl_slow_path(vertex, indexed_crate, inherent_impls_only)
-        }
+        _ => resolve_all_impls(vertex, indexed_crate, inherent_impls_only),
     }
 }
 
@@ -287,14 +284,30 @@ fn trait_path_matches(candidate: &FieldValue, path: &[String]) -> bool {
         })
 }
 
-fn resolve_owner_impl_slow_path<'a>(
+fn resolve_all_impls<'a>(
     vertex: &Vertex<'a>,
     indexed_crate: &'a IndexedCrate<'a>,
     inherent_impls_only: bool,
 ) -> VertexIterator<'a, Vertex<'a>> {
-    resolve_matching_impls(vertex, indexed_crate, move |imp| {
-        !inherent_impls_only || imp.trait_.is_none()
-    })
+    if !inherent_impls_only {
+        return resolve_matching_impls(vertex, indexed_crate, |_| true);
+    }
+
+    let origin = vertex.origin;
+    let Some(Item {
+        id,
+        inner: ItemEnum::Struct(_) | ItemEnum::Enum(_) | ItemEnum::Union(_),
+        ..
+    }) = vertex.as_item()
+    else {
+        panic!("vertex was neither a struct, enum, or union");
+    };
+
+    if let Some(impls) = indexed_crate.inherent_impl_index.get(id) {
+        Box::new(impls.iter().map(move |item| origin.make_item_vertex(item)))
+    } else {
+        Box::new(std::iter::empty())
+    }
 }
 
 fn resolve_matching_impls<'a>(
