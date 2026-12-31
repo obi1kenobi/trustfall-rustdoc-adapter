@@ -290,9 +290,12 @@ pub struct IndexedCrate<'a> {
     /// index: variant id -> owning enum, index of variant inside enum.
     pub(crate) variant_owner_index: HashMap<Id, (&'a Item, usize)>,
 
-    /// Associated item IDs from traits and from impls listed by structs, enums, or unions.
-    /// Free function lookups check membership only for known functions,
-    /// so building this set doesn't require resolving each ID to check its kind.
+    /// IDs of associated functions, types, and constants from all traits
+    /// and impls in rustdoc's index.
+    ///
+    /// Rustdoc uses [`ItemEnum::Function`] for both free and associated functions.
+    /// If a function's ID is in this set, it's a method (i.e. an associated
+    /// function). Otherwise, it's a free function.
     pub(crate) associated_item_ids: HashSet<Id>,
 
     /// Trait items defined in external crates are not present in the `inner: &Crate` field,
@@ -655,8 +658,14 @@ struct OwnerIndexes<'a> {
 fn build_owner_indexes(index: &HashMap<Id, Item>) -> OwnerIndexes<'_> {
     let mut indexes = OwnerIndexes::default();
     for owner in index.values() {
-        if let ItemEnum::Trait(trait_) = &owner.inner {
-            indexes.associated_item_ids.extend(&trait_.items);
+        // If `Decode` is a trait in the current crate,
+        // rustdoc can include `impl Decode for String` in its index without
+        // listing it under any struct, enum, or union. Collect each impl's items
+        // directly so we don't mistake its methods for free functions.
+        match &owner.inner {
+            ItemEnum::Trait(trait_) => indexes.associated_item_ids.extend(&trait_.items),
+            ItemEnum::Impl(impl_) => indexes.associated_item_ids.extend(&impl_.items),
+            _ => {}
         }
 
         for &impl_id in listed_impls(owner) {
@@ -667,18 +676,16 @@ fn build_owner_indexes(index: &HashMap<Id, Item>) -> OwnerIndexes<'_> {
             // if rustdoc happens to omit an item due to a bug.
             if let Some(item) = index.get(&impl_id)
                 && let ItemEnum::Impl(impl_) = &item.inner
+                && impl_.trait_.is_none()
             {
-                indexes.associated_item_ids.extend(&impl_.items);
-                if impl_.trait_.is_none() {
-                    // With `or_default()`, the first push would allocate several slots
-                    // even for a type with just one inherent impl. The "one impl" case is common,
-                    // so limit that allocation to save memory pressure.
-                    indexes
-                        .inherent_impl_index
-                        .entry(owner.id)
-                        .or_insert_with(|| Vec::with_capacity(1))
-                        .push(item);
-                }
+                // With `or_default()`, the first push would allocate several slots
+                // even for a type with just one inherent impl. The "one impl" case is common,
+                // so limit that allocation to save memory pressure.
+                indexes
+                    .inherent_impl_index
+                    .entry(owner.id)
+                    .or_insert_with(|| Vec::with_capacity(1))
+                    .push(item);
             }
         }
     }
