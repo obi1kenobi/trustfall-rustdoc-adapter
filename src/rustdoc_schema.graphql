@@ -33,6 +33,17 @@ type Crate {
   """
   root_module: Module!
 
+  """
+  Top-level Rust items defined in the crate.
+
+  This includes modules at any depth and items defined directly in them,
+  such as structs, traits, and impls. It also includes enum variants since
+  they can be re-exported at module scope.
+
+  It excludes items associated with another (non-module) item,
+  such as `StructField`, `Method`, `AssociatedType`, or `AssociatedConstant` vertices.
+  Look up such items through the item they are associated with.
+  """
   item: [Item!]
 
   """

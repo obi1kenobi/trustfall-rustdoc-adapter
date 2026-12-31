@@ -254,6 +254,9 @@ pub struct IndexedCrate<'a> {
     /// only holds associated function ("method") items!
     pub(crate) impl_method_index: HashMap<ImplEntry<'a>, Vec<(&'a Item, &'a Item)>>,
 
+    /// index: impl owner ID -> inherent impls, including impls without methods
+    pub(crate) inherent_impl_index: HashMap<Id, Vec<&'a Item>>,
+
     /// index: impl ID -> ID of one owner that lists the impl
     ///
     /// Rustdoc can list the same impl under both its self type and a trait argument.
@@ -287,8 +290,10 @@ pub struct IndexedCrate<'a> {
     /// index: variant id -> owning enum, index of variant inside enum.
     pub(crate) variant_owner_index: HashMap<Id, (&'a Item, usize)>,
 
-    /// Functions declared in traits or in impls of structs, enums, or unions.
-    pub(crate) owned_function_ids: HashSet<Id>,
+    /// Associated item IDs from traits and from impls listed by structs, enums, or unions.
+    /// Free function lookups check membership only for known functions,
+    /// so building this set doesn't require resolving each ID to check its kind.
+    pub(crate) associated_item_ids: HashSet<Id>,
 
     /// Trait items defined in external crates are not present in the `inner: &Crate` field,
     /// even if they are implemented by a type in that crate. This also includes
@@ -346,7 +351,7 @@ impl<'a> PubItemKindIndex<'a> {
         }
     }
 
-    fn from_crate(crate_: &'a Crate, owned_function_ids: &HashSet<Id>) -> Self {
+    fn from_crate(crate_: &'a Crate, associated_item_ids: &HashSet<Id>) -> Self {
         // Parallelizing this pass over items is slower than a sequential fold.
         // See https://github.com/obi1kenobi/trustfall-rustdoc-adapter/pull/902#issuecomment-3054606032
         // for a comparison of the runtimes.
@@ -369,7 +374,7 @@ impl<'a> PubItemKindIndex<'a> {
                         acc.enums.insert(item.id, item);
                     }
                     rustdoc_types::ItemEnum::Function { .. }
-                        if !owned_function_ids.contains(&item.id) =>
+                        if !associated_item_ids.contains(&item.id) =>
                     {
                         // This is a free function.
                         acc.free_functions.insert(item.id, item);
@@ -640,15 +645,44 @@ fn import_entries<'a>(
     paths.into_iter().map(move |p| (p.path, item))
 }
 
-fn build_impl_owner_index(index: &HashMap<Id, Item>) -> HashMap<Id, Id> {
-    index
-        .values()
-        .flat_map(|owner| {
-            listed_impls(owner)
-                .iter()
-                .map(move |&impl_id| (impl_id, owner.id))
-        })
-        .collect()
+#[derive(Default)]
+struct OwnerIndexes<'a> {
+    impl_owner_index: HashMap<Id, Id>,
+    inherent_impl_index: HashMap<Id, Vec<&'a Item>>,
+    associated_item_ids: HashSet<Id>,
+}
+
+fn build_owner_indexes(index: &HashMap<Id, Item>) -> OwnerIndexes<'_> {
+    let mut indexes = OwnerIndexes::default();
+    for owner in index.values() {
+        if let ItemEnum::Trait(trait_) = &owner.inner {
+            indexes.associated_item_ids.extend(&trait_.items);
+        }
+
+        for &impl_id in listed_impls(owner) {
+            indexes.impl_owner_index.insert(impl_id, owner.id);
+
+            // Resolve the impl block, if we can find it in the index.
+            // In principle, this *should* always find a match, but we don't want to crash
+            // if rustdoc happens to omit an item due to a bug.
+            if let Some(item) = index.get(&impl_id)
+                && let ItemEnum::Impl(impl_) = &item.inner
+            {
+                indexes.associated_item_ids.extend(&impl_.items);
+                if impl_.trait_.is_none() {
+                    // With `or_default()`, the first push would allocate several slots
+                    // even for a type with just one inherent impl. The "one impl" case is common,
+                    // so limit that allocation to save memory pressure.
+                    indexes
+                        .inherent_impl_index
+                        .entry(owner.id)
+                        .or_insert_with(|| Vec::with_capacity(1))
+                        .push(item);
+                }
+            }
+        }
+    }
+    indexes
 }
 
 impl<'a> IndexedCrate<'a> {
@@ -673,9 +707,10 @@ impl<'a> IndexedCrate<'a> {
         };
 
         let build_item_kinds = || {
-            let owned_function_ids = build_owned_function_ids(&crate_.index);
-            let pub_item_kind_index = PubItemKindIndex::from_crate(crate_, &owned_function_ids);
-            (owned_function_ids, pub_item_kind_index)
+            let owners = build_owner_indexes(&crate_.index);
+            let pub_item_kind_index =
+                PubItemKindIndex::from_crate(crate_, &owners.associated_item_ids);
+            (owners, pub_item_kind_index)
         };
 
         let build_variants = || {
@@ -693,15 +728,11 @@ impl<'a> IndexedCrate<'a> {
 
         // Run inexpensive scans sequentially alongside other index builders.
         // `rayon`'s `HashMap::par_iter()` first collects references into a vector.
-        // Parallelizing these scans showed no measurable improvement in end-to-end
-        // `cargo-semver-checks` runtime on `aws-sdk-ec2`.
+        // Switching six such scans to sequential iteration had no measurable effect
+        // on end-to-end `cargo-semver-checks` runtime on `aws-sdk-ec2`.
+        // See https://github.com/obi1kenobi/trustfall-rustdoc-adapter/pull/1302
         let build_items = || join(build_item_kinds, build_variants);
-        let build_impls = || {
-            join(
-                || build_impl_owner_index(&crate_.index),
-                || build_impl_method_index(&crate_.index, stability_policy),
-            )
-        };
+        let build_methods = || build_impl_method_index(&crate_.index, stability_policy);
         let build_traits_and_exports = || {
             join(
                 || create_manually_inlined_builtin_traits(crate_),
@@ -709,15 +740,19 @@ impl<'a> IndexedCrate<'a> {
             )
         };
 
-        let ((api, items), (impls, traits_and_exports)) = join(
+        let ((api, items), (impl_method_index, traits_and_exports)) = join(
             || join(build_public_api, build_items),
-            || join(build_impls, build_traits_and_exports),
+            || join(build_methods, build_traits_and_exports),
         );
         let (visibility_tracker, imports_index, mut flags) = api;
         let (item_kinds, variants) = items;
-        let (owned_function_ids, pub_item_kind_index) = item_kinds;
+        let (owners, pub_item_kind_index) = item_kinds;
+        let OwnerIndexes {
+            impl_owner_index,
+            inherent_impl_index,
+            associated_item_ids,
+        } = owners;
         let (variant_name_index, variant_owner_index) = variants;
-        let (impl_owner_index, impl_method_index) = impls;
         let ((manually_inlined_builtin_traits, sized_trait), exports) = traits_and_exports;
         let (export_name_index, has_c_variadic_functions) = exports;
 
@@ -749,8 +784,9 @@ impl<'a> IndexedCrate<'a> {
             flags,
             imports_index,
             impl_method_index,
+            inherent_impl_index,
             impl_owner_index,
-            owned_function_ids,
+            associated_item_ids,
             export_name_index,
             has_c_variadic_functions,
             variant_name_index,
@@ -892,45 +928,6 @@ impl<'a> IndexedCrate<'a> {
     pub fn is_trait_public_api_sealed(&self, id: &'a Id) -> bool {
         !self.flags[id].is_pub_api_implementable()
     }
-}
-
-fn build_owned_function_ids<'a>(index: &'a HashMap<Id, Item>) -> HashSet<Id> {
-    let functions = |owner: &'a Item| {
-        let trait_items = match &owner.inner {
-            ItemEnum::Trait(t) => t.items.as_slice(),
-            _ => &[],
-        };
-
-        // Resolve the impl block, if we can find it in the index.
-        // In principle, this *should* always find a match, but we don't want to crash
-        // if rustdoc happens to omit an item due to a bug.
-        let impl_items = listed_impls(owner)
-            .iter()
-            .filter_map(|id| index.get(id))
-            // Get the IDs of the items inside it.
-            .flat_map(|item| match &item.inner {
-                ItemEnum::Impl(impl_) => impl_.items.as_slice(),
-                _ => &[],
-            });
-        trait_items
-            .iter()
-            .chain(impl_items)
-            // Resolve each item, if we can find it in the index.
-            // In principle, this *should* always find a match, but we don't want to crash
-            // if rustdoc happens to omit an item due to a bug.
-            .filter_map(|id| index.get(id))
-            // Only keep the functions inside.
-            .filter(|item| matches!(item.inner, ItemEnum::Function(..)))
-            .map(|item| item.id)
-    };
-
-    #[cfg(feature = "rayon")]
-    return index
-        .par_iter()
-        .flat_map_iter(|(_, owner)| functions(owner))
-        .collect();
-    #[cfg(not(feature = "rayon"))]
-    return index.values().flat_map(functions).collect();
 }
 
 fn index_exports_and_check_c_variadics(index: &HashMap<Id, Item>) -> (HashMap<&str, &Item>, bool) {
@@ -4205,7 +4202,87 @@ expected exactly one importable path for `Foo` items in this crate but got: {act
     mod index_tests {
         use itertools::Itertools;
 
-        use crate::{IndexedCrate, indexed_crate::ImplEntry, test_util::load_pregenerated_rustdoc};
+        use crate::{
+            IndexedCrate,
+            indexed_crate::{ImplEntry, listed_impls},
+            test_util::load_pregenerated_rustdoc,
+        };
+
+        /// `Impl.method` can fall back to a scan when the owner lookup misses,
+        /// so query results alone can hide an incomplete index.
+        ///
+        /// Rustdoc lists `impl ReadFrom<Source> for MultiMethodOwner` under
+        /// both `Source` and `MultiMethodOwner`. Either is a valid owner.
+        #[test]
+        fn impl_owner_index_covers_inherent_and_trait_impls() {
+            let rustdoc = load_pregenerated_rustdoc("method_lookup_optimization");
+            let indexed_crate = IndexedCrate::new(&rustdoc);
+            let id = super::find_item_id(&rustdoc, "MultiMethodOwner");
+            let rustdoc_types::ItemEnum::Struct(owner) = &rustdoc.index[id].inner else {
+                panic!("MultiMethodOwner must be a struct");
+            };
+
+            for impl_id in &owner.impls {
+                let owner_id = indexed_crate.impl_owner_index[impl_id];
+                let recorded_owner = &rustdoc.index[&owner_id];
+                assert!(listed_impls(recorded_owner).contains(impl_id));
+            }
+        }
+
+        /// The `Decode` impl on `Widths` has no methods.
+        /// If we indexed it as inherent, a query requiring the `method` edge
+        /// would still discard it. Compare impl IDs directly to catch that mistake.
+        #[test]
+        fn inherent_impl_index_matches_listed_inherent_impls() {
+            let rustdoc = load_pregenerated_rustdoc("impl_owner_instantiations");
+            let indexed_crate = IndexedCrate::new(&rustdoc);
+            let id = super::find_item_id(&rustdoc, "Widths");
+            let rustdoc_types::ItemEnum::Union(union) = &rustdoc.index[id].inner else {
+                panic!("Widths must be a union");
+            };
+
+            let mut expected = union
+                .impls
+                .iter()
+                .filter_map(|id| rustdoc.index.get(id))
+                .filter_map(|item| match &item.inner {
+                    rustdoc_types::ItemEnum::Impl(impl_) if impl_.trait_.is_none() => Some(item.id),
+                    _ => None,
+                })
+                .collect_vec();
+            assert!(
+                expected.len() > 1,
+                "need multiple inherent impls on `Widths` to catch one overwriting another"
+            );
+            let mut actual = indexed_crate.inherent_impl_index[id]
+                .iter()
+                .map(|item| item.id)
+                .collect_vec();
+
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(expected, actual);
+        }
+
+        /// Keep `Foo::inside_impl_block` public so the visibility check alone
+        /// can't exclude it from the free function index.
+        ///
+        /// Queries that use this index require an `importable_path`. Since
+        /// `Foo::inside_impl_block` cannot be imported, that edge would hide
+        /// the mistake if we indexed it as a free function. Check the index directly.
+        #[test]
+        fn free_function_index_excludes_associated_functions() {
+            let rustdoc = load_pregenerated_rustdoc("function_has_body");
+            let indexed_crate = IndexedCrate::new(&rustdoc);
+            let mut names = indexed_crate
+                .pub_item_kind_index
+                .free_functions
+                .values()
+                .map(|item| item.name.as_deref().expect("missing function name"))
+                .collect_vec();
+            names.sort_unstable();
+            assert_eq!(["extern_no_body", "top_level"], names.as_slice());
+        }
 
         #[test]
         fn defaulted_trait_items_overridden_in_impls_have_single_item_in_index() {

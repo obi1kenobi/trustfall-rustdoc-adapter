@@ -288,8 +288,8 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
 
 /// Resolve public items with candidate value `importable_path` and type `destination_type`.
 ///
-/// If the destination is `None` or an unrecognised string, we conservatively return all
-/// items that match the candidate value.
+/// If the destination is `None` or an unrecognised string, we conservatively return
+/// all matching items eligible for `Crate.item`.
 fn resolve_items_by_importable_path<'a>(
     crate_vertex: &'a IndexedCrate,
     origin: Origin,
@@ -527,16 +527,7 @@ fn resolve_top_level_items<'a>(
     // We look up the `crate_id` of the root module of the crate, and then discard any items
     // that don't belong to that same `crate_id`. This matches the fast-path behavior.
     let own_crate_id = crate_vertex.inner.index[&crate_vertex.inner.root].crate_id;
-    let items = items
-        .filter(move |item| item.crate_id == own_crate_id)
-        .filter(move |item| {
-            // We don't consider methods as top-level items in a crate.
-            // We should only return methods as owned items within a trait or impl.
-            // If we are to return this item, then either the item isn't a function at all,
-            // or it's a top-level function (i.e. its ID isn't in `owned_function_ids`).
-            !matches!(item.inner, rustdoc_types::ItemEnum::Function(..))
-                || !crate_vertex.owned_function_ids.contains(&item.id)
-        });
+    let items = items.filter(move |item| item.crate_id == own_crate_id);
 
     resolve_item_vertices(crate_vertex, origin, items)
 }
@@ -549,7 +540,22 @@ pub(in crate::adapter) fn resolve_item_vertices<'a>(
     let mut discriminants_by_enum: HashMap<_, _> = HashMap::default();
     Box::new(
         items
-            .filter(|item| crate::adapter::supported_item_kind(item))
+            // Methods belong on `Trait.method` and `Impl.method`. The path index
+            // can still contain `Trait::method` because we track paths for reachability.
+            // Exclude associated items here to cover both full scans and path lookups.
+            //
+            // Rustdoc uses `Function` for both free functions and methods,
+            // so only functions need an ownership check.
+            .filter(move |item| match item.inner {
+                ItemEnum::StructField(..)
+                | ItemEnum::AssocType { .. }
+                | ItemEnum::AssocConst { .. } => {
+                    // Fields and associated items are never top-level items.
+                    false
+                }
+                ItemEnum::Function(..) => !crate_vertex.associated_item_ids.contains(&item.id),
+                _ => crate::adapter::supported_item_kind(item),
+            })
             .map(move |item| {
                 if matches!(item.inner, ItemEnum::Variant(_)) {
                     let (owner, index) = crate_vertex
