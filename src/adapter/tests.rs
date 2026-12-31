@@ -2113,6 +2113,7 @@ fn rustdoc_associated_consts() {
                 inherent_impl {
                     associated_constant {
                         name @output
+                        kind: __typename @output
                         default @output
                     }
                 }
@@ -2128,6 +2129,7 @@ fn rustdoc_associated_consts() {
             ... on Trait {
                 associated_constant {
                     name @output
+                    kind: __typename @output
                     default @output
                 }
             }
@@ -2144,6 +2146,7 @@ fn rustdoc_associated_consts() {
     #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
     struct Output {
         name: String,
+        kind: String,
         default: Option<String>,
     }
 
@@ -2161,6 +2164,7 @@ fn rustdoc_associated_consts() {
     similar_asserts::assert_eq!(
         vec![Output {
             name: "START".into(),
+            kind: "AssociatedConstant".into(),
             default: Some("0".into()),
         },],
         results
@@ -2177,22 +2181,27 @@ fn rustdoc_associated_consts() {
         vec![
             Output {
                 name: "DEFAULT_BATCH_SIZE".into(),
+                kind: "AssociatedConstant".into(),
                 default: Some("16".into()),
             },
             Output {
                 name: "INVALID_BATCH_SIZE".into(),
+                kind: "AssociatedConstant".into(),
                 default: Some("_".into()), // evaluating a const expression
             },
             Output {
                 name: "LOG_AS".into(),
+                kind: "AssociatedConstant".into(),
                 default: Some("\"[batch]\"".into()),
             },
             Output {
                 name: "MAX_BATCH_SIZE".into(),
+                kind: "AssociatedConstant".into(),
                 default: None,
             },
             Output {
                 name: "MIN_BATCH_SIZE".into(),
+                kind: "AssociatedConstant".into(),
                 default: Some("_".into()), // call to a `const fn`
             },
         ],

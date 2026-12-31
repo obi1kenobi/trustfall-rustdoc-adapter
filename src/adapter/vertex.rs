@@ -120,6 +120,7 @@ impl Typename for Vertex<'_> {
                 rustdoc_types::ItemEnum::Constant { .. } => "Constant",
                 rustdoc_types::ItemEnum::Static(..) => "Static",
                 rustdoc_types::ItemEnum::AssocType { .. } => "AssociatedType",
+                rustdoc_types::ItemEnum::AssocConst { .. } => "AssociatedConstant",
                 rustdoc_types::ItemEnum::Macro { .. } => "Macro",
                 rustdoc_types::ItemEnum::ProcMacro(proc) => match proc.kind {
                     rustdoc_types::MacroKind::Bang => "FunctionLikeProcMacro",
