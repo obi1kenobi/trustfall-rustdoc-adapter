@@ -77,6 +77,21 @@ static CORE: LazyLock<Crate> = LazyLock::new(|| {
     rustdoc
 });
 
+#[test]
+fn primitive_documentation_has_no_importable_paths() {
+    let indexed = crate::IndexedCrate::new(&CORE);
+    let ItemEnum::Module(root) = &CORE.index[&CORE.root].inner else {
+        panic!("expected the crate root to be a module");
+    };
+    let primitive = root
+        .items
+        .iter()
+        .filter_map(|id| CORE.index.get(id))
+        .find(|item| matches!(item.inner, ItemEnum::Primitive(_)))
+        .expect("expected primitive documentation at the root of core");
+    assert!(indexed.publicly_importable_names(&primitive.id).is_empty());
+}
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
 struct Output {
     path: Vec<String>,

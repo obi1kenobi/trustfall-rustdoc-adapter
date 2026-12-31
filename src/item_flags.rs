@@ -55,15 +55,15 @@ impl ItemFlag {
         (self.0 & (Self::PUB_REACHABLE.0 | Self::NON_PUB_API_REACHABLE.0)) != 0
     }
 
-    /// Whether the item is reachable from another crate via the public API of this crate.
+    /// Whether a downstream crate can reach this item through the public API.
     ///
-    /// This means the item is importable, or is a public API component of an importable item.
-    /// For example: a `pub trait` at the root `lib.rs` file, and a `pub fn` within the trait,
-    /// are both items where [`Self::is_pub_reachable()`] returns `true`.
+    /// Given `pub trait Parser { fn parse(); }` at the crate root, downstream crates
+    /// can import `Parser` and use `parse` through the trait. Both are public API
+    /// even though `parse` cannot be imported separately.
     ///
-    /// An example where [`Self::is_pub_reachable()`] returns `false` but [`Self::is_reachable()`]
-    /// would return `true` is a `#[doc(hidden)]` non-deprecated item. Such an item is not part of
-    /// the public API, even though it is possible to access from outside its crate.
+    /// A non-deprecated `#[doc(hidden)] pub fn hidden() {}` at the crate root
+    /// can be imported directly. If that's its only path, [`Self::is_reachable()`]
+    /// returns `true` and this method returns `false`.
     #[inline]
     pub(crate) fn is_pub_reachable(&self) -> bool {
         (self.0 & Self::PUB_REACHABLE.0) != 0
@@ -223,17 +223,19 @@ pub(crate) fn initialize_flags(
 }
 
 /// Report how `item` is reachable and what its children inherit.
-/// Pass all of `item`'s importable paths under `stability_policy`
-/// in one nonempty slice.
+/// Pass the complete, nonempty result of [`VisibilityTracker::collect_paths`]
+/// for `item`, using the same `stability_policy` as the tracker.
 ///
 /// A struct, enum, union or trait with both public and non-public API paths
 /// keeps both flags. Its children inherit only from public API paths.
 /// For example, visiting the paths of `pub struct S { pub x: u8 }` separately
 /// would incorrectly give `x` both flags.
 ///
-/// A child can also have its own import paths or inherit reachability
+/// A child can also have its own paths or inherit reachability
 /// from several owners. Combine all contributions for each ID with
 /// [`ItemFlag::record_reachability`].
+///
+/// [`VisibilityTracker::collect_paths`]: crate::visibility_tracker::VisibilityTracker::collect_paths
 pub(crate) fn visit_reachability(
     index: &HashMap<Id, Item>,
     item: &Item,
