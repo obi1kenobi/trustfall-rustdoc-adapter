@@ -10854,6 +10854,42 @@ fn item_lookup_by_path_optimization() {
     similar_asserts::assert_eq!(expected_results, results);
 }
 
+/// A query for `Function` would use the free function index, which already
+/// excludes methods. Query `Importable` to exercise the path index alone.
+#[test]
+fn item_lookup_by_importable_path_excludes_trait_methods() {
+    get_test_data!(data, function_has_body);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Importable {
+                name @output
+                importable_path {
+                    path @filter(op: "one_of", value: ["$paths"])
+                }
+            }
+        }
+    }
+}
+"#;
+    let paths = vec![
+        vec!["function_has_body", "top_level"],
+        vec!["function_has_body", "Bar", "trait_no_body"],
+    ];
+    let rows: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "paths" => paths },
+    )
+    .expect("failed to query items by importable path")
+    .collect();
+
+    assert_eq!(rows, [btreemap! { "name".into() => "top_level".into() }]);
+}
+
 /// The struct has two paths spelled `exports::Shared`. Visiting it once
 /// should yield one row for each path, with its own modifiers.
 #[test]
@@ -11066,6 +11102,50 @@ fn function_lookup_skips_impossible_c_variadic_searches_per_crate() {
         })
         .count();
     assert_eq!(searches, 2);
+}
+
+#[test]
+fn inherent_impl_respects_crate_origin() {
+    // `inherent_impl` must include `impl Private` even though `Private`
+    // is private and the impl defines only a constant.
+    get_test_data!(baseline, inherent_impl_privacy);
+
+    // Rustdoc can reuse IDs across crates. With no impls in the current crate,
+    // a lookup in the wrong index can't match by accident.
+    get_test_data!(current, statics);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$owner"])
+                    inherent_impl {
+                        associated_constant {
+                            name @output
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+    let results: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "owner" => "Private" },
+    )
+    .expect("failed to query the baseline's inherent impls")
+    .collect();
+
+    assert_eq!(
+        results,
+        [btreemap! { "name".into() => "PRIVATE_OWNER".into() }]
+    );
 }
 
 #[test]
@@ -12630,6 +12710,33 @@ fn variant_lookup_ignores_null_and_duplicate_names_per_enum() {
             },
         ]
     );
+}
+
+/// `type_generic_bounds` has fields on structs, a union, and an enum variant.
+/// All three kinds of fields are represented as `StructField`.
+#[test]
+fn crate_item_excludes_fields() {
+    get_test_data!(data, type_generic_bounds);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on StructField {
+                name @output
+            }
+        }
+    }
+}
+"#;
+    let mut rows = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        BTreeMap::<String, FieldValue>::new(),
+    )
+    .expect("failed to query fields directly through Crate.item");
+    assert_eq!(rows.next(), None);
 }
 
 #[test]
@@ -18132,6 +18239,7 @@ fn rustdoc_trait_has_generic_associated_types() {
                     type_name: name @output
                     generic_parameter {
                         generic_name: name @output
+                        generic_kind: __typename @output
                     }
                 }
             }
@@ -18150,6 +18258,7 @@ fn rustdoc_trait_has_generic_associated_types() {
         trait_name: String,
         type_name: String,
         generic_name: String,
+        generic_kind: String,
     }
 
     let mut results: Vec<_> =
@@ -18165,34 +18274,41 @@ fn rustdoc_trait_has_generic_associated_types() {
                 trait_name: "ConstGenericTrait".into(),
                 type_name: "ConstTrait".into(),
                 generic_name: "N".into(),
+                generic_kind: "GenericConstParameter".into(),
             },
             Output {
                 trait_name: "LifetimeGenericTrait".into(),
                 type_name: "Item".into(),
                 generic_name: "'a".into(),
+                generic_kind: "GenericLifetimeParameter".into(),
             },
             Output {
                 trait_name: "TypeGenericTrait".into(),
                 type_name: "Item".into(),
                 generic_name: "T".into(),
+                generic_kind: "GenericTypeParameter".into(),
             },
             Output {
                 trait_name: "TypeLifetimeGenericTrait".into(),
                 type_name: "Item".into(),
                 generic_name: "'a".into(),
+                generic_kind: "GenericLifetimeParameter".into(),
             },
             Output {
                 trait_name: "TypeLifetimeGenericTrait".into(),
                 type_name: "Item".into(),
                 generic_name: "T".into(),
+                generic_kind: "GenericTypeParameter".into(),
             },
         ],
         results
     );
 }
 
+/// Both the trait and the associated type are named `ConstTrait` and take
+/// a const parameter `N`. Check the item kind to distinguish them.
 #[test]
-fn rustdoc_item_has_generic_associated_types() {
+fn crate_item_excludes_generic_associated_types() {
     get_test_data!(data, generic_associated_types);
     let adapter = RustdocAdapter::new(&data, None);
     let adapter = Arc::new(&adapter);
@@ -18202,7 +18318,8 @@ fn rustdoc_item_has_generic_associated_types() {
     Crate {
         item {
             ... on GenericItem {
-                type_name: name @output
+                item_kind: __typename @output
+                item_name: name @output
                 generic_parameter {
                     generic_name: name @output
                     generic_kind: __typename @output
@@ -18218,53 +18335,27 @@ fn rustdoc_item_has_generic_associated_types() {
     let schema =
         Schema::parse(include_str!("../rustdoc_schema.graphql")).expect("schema failed to parse");
 
-    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
     struct Output {
-        type_name: String,
+        item_kind: String,
+        item_name: String,
         generic_name: String,
         generic_kind: String,
     }
 
-    let mut results: Vec<_> =
+    let results: Vec<_> =
         trustfall::execute_query(&schema, adapter.clone(), query, variables.clone())
             .expect("failed to run query")
             .map(|row| row.try_into_struct().expect("shape mismatch"))
             .collect();
-    results.sort_unstable();
 
     similar_asserts::assert_eq!(
-        vec![
-            Output {
-                type_name: "ConstTrait".into(),
-                generic_name: "N".into(),
-                generic_kind: "GenericConstParameter".into(),
-            },
-            Output {
-                type_name: "ConstTrait".into(),
-                generic_name: "N".into(),
-                generic_kind: "GenericConstParameter".into(),
-            },
-            Output {
-                type_name: "Item".into(),
-                generic_name: "'a".into(),
-                generic_kind: "GenericLifetimeParameter".into(),
-            },
-            Output {
-                type_name: "Item".into(),
-                generic_name: "'a".into(),
-                generic_kind: "GenericLifetimeParameter".into(),
-            },
-            Output {
-                type_name: "Item".into(),
-                generic_name: "T".into(),
-                generic_kind: "GenericTypeParameter".into(),
-            },
-            Output {
-                type_name: "Item".into(),
-                generic_name: "T".into(),
-                generic_kind: "GenericTypeParameter".into(),
-            },
-        ],
+        vec![Output {
+            item_kind: "Trait".into(),
+            item_name: "ConstTrait".into(),
+            generic_name: "N".into(),
+            generic_kind: "GenericConstParameter".into(),
+        }],
         results
     );
 }
