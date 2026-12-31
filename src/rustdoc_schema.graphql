@@ -1452,7 +1452,7 @@ type Trait implements Item & Importable & GenericItem {
   associated_type: [AssociatedType!]
 
   """
-  Constants associated with this type that are defined in this impl.
+  Constants declared in this trait, with or without a default value.
   """
   associated_constant: [AssociatedConstant!]
 }
