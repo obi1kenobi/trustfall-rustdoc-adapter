@@ -44,16 +44,27 @@ impl<'a> VisibilityTracker<'a> {
         }
     }
 
+    /// Collect the paths that determine an item's reachability.
+    ///
+    /// Suppose `pub trait Parser { fn parse(); }` at the crate root also has
+    /// a `#[doc(hidden)]` reexport named `HiddenParser`. The method is public API
+    /// via `Parser::parse` and non-public API via `HiddenParser::parse`.
+    /// We return both paths even though neither can be imported with `use`.
+    ///
     /// An `impl` cannot be imported directly. For reachability analysis,
     /// we return the paths to each type that lists the `impl`, with the
     /// `impl`'s own modifiers applied. For example, if the `impl` has
     /// `#[doc(hidden)]`, the same path can be public API for the type
     /// and non-public API for the `impl`.
-    pub(crate) fn collect_publicly_importable_names(&self, id: u32) -> Vec<ImportablePath<'a>> {
+    ///
+    /// Pass the ID of the exposed item in rustdoc's index. Starting at
+    /// `pub use Foo as Bar;` would panic because the path has no name to replace.
+    /// Starting at a glob can yield the enclosing module's paths instead.
+    pub(crate) fn collect_paths(&self, id: u32) -> Vec<ImportablePath<'a>> {
         let mut already_visited_ids = Default::default();
         let mut result = Default::default();
 
-        self.collect_publicly_importable_names_inner(
+        self.collect_paths_inner(
             id,
             &mut already_visited_ids,
             &mut vec![],
@@ -64,7 +75,7 @@ impl<'a> VisibilityTracker<'a> {
         result
     }
 
-    fn collect_publicly_importable_names_inner(
+    fn collect_paths_inner(
         &self,
         next_id: u32,
         already_visited_ids: &mut HashSet<u32>,
@@ -152,13 +163,7 @@ impl<'a> VisibilityTracker<'a> {
         let next_modifiers =
             current_modifiers.union(EdgeModifiers::from_item(item, self.stability_policy));
 
-        self.collect_publicly_importable_names_recurse(
-            next_id,
-            already_visited_ids,
-            stack,
-            next_modifiers,
-            output,
-        );
+        self.collect_paths_recurse(next_id, already_visited_ids, stack, next_modifiers, output);
 
         // Undo any changes made to the stack, returning it to its pre-recursion state.
         if let Some(pushed_name) = push_name {
@@ -174,7 +179,7 @@ impl<'a> VisibilityTracker<'a> {
         assert!(removed);
     }
 
-    fn collect_publicly_importable_names_recurse(
+    fn collect_paths_recurse(
         &self,
         next_id: u32,
         already_visited_ids: &mut HashSet<u32>,
@@ -200,7 +205,7 @@ impl<'a> VisibilityTracker<'a> {
                     (imported_name, replaced_name)
                 });
 
-                self.collect_publicly_importable_names_inner(
+                self.collect_paths_inner(
                     parent_edge.parent_id,
                     already_visited_ids,
                     stack,

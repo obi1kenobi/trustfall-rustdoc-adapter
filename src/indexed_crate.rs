@@ -241,7 +241,7 @@ pub struct IndexedCrate<'a> {
     /// used by the standard library) when determining the public API.
     pub(crate) stability_policy: PublicApiStabilityPolicy,
 
-    /// index: importable name (in any namespace) -> list of distinct items under that name
+    /// index: importable name (in any namespace) -> distinct supported items under that name
     pub(crate) imports_index: HashMap<Path<'a>, Vec<&'a Item>>,
 
     /// index: item ID -> bit flags recording yes-no indicators for various item states
@@ -544,15 +544,16 @@ fn build_imports_and_flags<'a>(
 ) -> HashMap<Path<'a>, Vec<&'a Item>> {
     let resolve = |(id, item): (&Id, &'a Item)| {
         // This filter feeds both `imports_index` and reachability analysis.
+        // Leave the `paths_are_importable()` check to `import_entries()`.
+        //
         // Given `pub struct Foo;` and `#[doc(hidden)] pub use Foo as Bar;`,
-        // visiting the struct records both reachability flags for it.
-        // Its children inherit only from public API paths. Filtering out
-        // `impl` blocks here would skip the separate visit that records
-        // their non-public API reachability through `Bar`.
+        // visiting `Foo` sets both reachability flags on the struct, but its impls
+        // inherit only public API reachability. Skipping the impls here would
+        // lose their non-public API reachability through `Bar`.
         if !supported_item_kind(item) {
             return None;
         }
-        let paths = tracker.collect_publicly_importable_names(id.0);
+        let paths = tracker.collect_paths(id.0);
         // Structs, enums, unions and traits need an import path to be reachable.
         // Visiting those owners also covers children with no paths of their own.
         (!paths.is_empty()).then_some((item, paths))
@@ -625,15 +626,49 @@ fn build_imports_and_flags<'a>(
     }
 }
 
+/// Whether a downstream crate can use the paths from [`VisibilityTracker::collect_paths`]
+/// to import this item. Returning `true` doesn't imply that any such paths exist.
+fn paths_are_importable(item: &Item) -> bool {
+    match item.inner {
+        // Among functions with paths, only free functions have `Visibility::Public`.
+        // Rustdoc gives trait methods `Visibility::Default` even on public traits.
+        // A `pub` inherent method passes this check, but the tracker finds no paths
+        // because it stops at the method's impl.
+        ItemEnum::Function(_) => item.visibility == rustdoc_types::Visibility::Public,
+        ItemEnum::Module(_)
+        | ItemEnum::ExternCrate { .. }
+        | ItemEnum::Union(_)
+        | ItemEnum::Struct(_)
+        | ItemEnum::Enum(_)
+        | ItemEnum::Variant(_)
+        | ItemEnum::Trait(_)
+        | ItemEnum::TraitAlias(_)
+        | ItemEnum::TypeAlias(_)
+        | ItemEnum::Constant { .. }
+        | ItemEnum::Static(_)
+        | ItemEnum::ExternType
+        | ItemEnum::Macro(_)
+        | ItemEnum::ProcMacro(_) => true,
+        ItemEnum::StructField(_)
+        | ItemEnum::Impl(_)
+        | ItemEnum::AssocConst { .. }
+        | ItemEnum::AssocType { .. } => false,
+        // In `pub use Foo as Bar;`, `Bar` names `Foo`. The declaration itself has no path.
+        ItemEnum::Use(_) => false,
+        // Rustdoc lists primitive documentation pages as public items at the crate root.
+        // The page for tuples, for example, doesn't define a public item `core::tuple`.
+        ItemEnum::Primitive(_) => false,
+    }
+}
+
 fn import_entries<'a>(
     item: &'a Item,
     paths: Vec<ImportablePath<'a>>,
 ) -> impl Iterator<Item = (Path<'a>, &'a Item)> {
-    // `imports_index` serves queries for items importable by path.
-    // An `impl` cannot be imported directly.
-    let mut paths = match item.inner {
-        ItemEnum::Impl(..) => Vec::new(),
-        _ => paths,
+    let mut paths = if paths_are_importable(item) {
+        paths
+    } else {
+        Vec::new()
     };
 
     // A public type alias can name a unit struct while a glob exports
@@ -805,9 +840,8 @@ impl<'a> IndexedCrate<'a> {
 
     /// Return all the paths with which the given item can be imported from this crate.
     pub fn publicly_importable_names(&self, id: &'a Id) -> Vec<ImportablePath<'a>> {
-        if self.inner.index.contains_key(id) {
-            self.visibility_tracker
-                .collect_publicly_importable_names(id.0)
+        if self.inner.index.get(id).is_some_and(paths_are_importable) {
+            self.visibility_tracker.collect_paths(id.0)
         } else {
             Default::default()
         }
@@ -1842,6 +1876,34 @@ mod tests {
         );
     }
 
+    /// Check `imports_index` directly. Even if a lookup returned `Parser::parse`
+    /// as a free function, a query requiring `importable_path` would discard it
+    /// because `publicly_importable_names()` returns no paths for the method.
+    #[test]
+    fn trait_members_are_reachable_but_not_importable() {
+        let rustdoc = load_pregenerated_rustdoc("trait_member_paths");
+        let indexed = IndexedCrate::new(&rustdoc);
+
+        for name in ["parse", "Parsed", "MAX_LEN"] {
+            let id = find_item_id(&rustdoc, name);
+            assert!(indexed.flags[id].is_pub_reachable());
+            assert!(indexed.publicly_importable_names(id).is_empty());
+            for owner in ["Parser", "HiddenParser"] {
+                let path = ["trait_member_paths", owner, name];
+                assert!(!indexed.imports_index.contains_key(path.as_slice()));
+            }
+        }
+
+        // All three members inherit only public API reachability from `Parser`.
+        // `supported_item_kind()` excludes associated constants like `MAX_LEN`,
+        // so only the method and associated type get separate visits that record
+        // non-public API reachability through `HiddenParser`.
+        for name in ["parse", "Parsed"] {
+            let id = find_item_id(&rustdoc, name);
+            assert!(indexed.flags[id].is_non_pub_api_reachable());
+        }
+    }
+
     /// Ensure that methods, consts, and fields within structs are not importable.
     #[test]
     fn structs_are_not_modules() {
@@ -2075,6 +2137,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_impl_cannot_be_imported_under_its_owners_name() {
+        let rustdoc = load_pregenerated_rustdoc("function_has_body");
+        let indexed = IndexedCrate::new(&rustdoc);
+        let owner = find_item_id(&rustdoc, "Foo");
+        let [impl_] = indexed.inherent_impl_index[owner].as_slice() else {
+            panic!("expected one inherent impl");
+        };
+        assert!(indexed.publicly_importable_names(&impl_.id).is_empty());
+    }
+
     /// An `Impl` cannot satisfy an `importable_path` constraint on `Crate.item`,
     /// so query results would hide any extra `Impl` entries in the index.
     /// To avoid this, we check the index directly.
@@ -2177,6 +2250,11 @@ mod tests {
         let indexed = IndexedCrate::new(&rustdoc);
         let method = find_item_id(&rustdoc, "from");
         assert!(indexed.publicly_importable_names(method).is_empty());
+
+        // Even a path that can't be imported can set a reachability flag.
+        // A path to `from` itself could hide a failure to visit one of its owners.
+        let method_paths = indexed.visibility_tracker.collect_paths(method.0);
+        assert!(method_paths.is_empty());
 
         let flags = indexed.flags[method];
         assert!(flags.is_pub_reachable());
@@ -2298,6 +2376,21 @@ mod tests {
             };
 
             assert_exported_items_match(test_crate, &expected_items);
+        }
+
+        #[test]
+        fn reexport_declarations_have_no_importable_paths() {
+            let rustdoc = load_pregenerated_rustdoc("trait_member_paths");
+            let indexed = IndexedCrate::new(&rustdoc);
+
+            for is_glob in [false, true] {
+                let item = rustdoc
+                    .index
+                    .values()
+                    .find(|item| matches!(&item.inner, ItemEnum::Use(import) if import.is_glob == is_glob))
+                    .expect("expected both named and glob reexports");
+                assert!(indexed.publicly_importable_names(&item.id).is_empty());
+            }
         }
 
         #[test]

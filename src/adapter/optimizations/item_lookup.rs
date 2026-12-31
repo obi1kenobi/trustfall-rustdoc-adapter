@@ -312,9 +312,12 @@ fn resolve_items_by_importable_path<'a>(
         }
     };
 
+    // Every hit in `imports_index` already passes the kind and ownership checks
+    // in `resolve_item_vertices()`, so we can construct vertices directly.
+    //
     // All candidate paths must share one vertex iterator so each enum's discriminants
     // are computed at most once during this traversal.
-    resolve_item_vertices(crate_vertex, origin, items)
+    make_item_vertices(crate_vertex, origin, items)
 }
 
 fn resolve_items_by_any_importable_path<'a>(
@@ -537,43 +540,42 @@ pub(in crate::adapter) fn resolve_item_vertices<'a>(
     origin: Origin,
     items: impl Iterator<Item = &'a Item> + 'a,
 ) -> VertexIterator<'a, Vertex<'a>> {
+    let items = items.filter(move |item| match item.inner {
+        // Rustdoc uses `Function` for both free functions and methods.
+        // Check the owner to keep only free functions on `Crate.item`.
+        // Methods belong on `Trait.method` and `Impl.method`.
+        ItemEnum::Function(..) => !crate_vertex.associated_item_ids.contains(&item.id),
+        // Fields and associated items are never top-level items.
+        ItemEnum::StructField(..) | ItemEnum::AssocType { .. } | ItemEnum::AssocConst { .. } => {
+            false
+        }
+        _ => crate::adapter::supported_item_kind(item),
+    });
+    make_item_vertices(crate_vertex, origin, items)
+}
+
+fn make_item_vertices<'a>(
+    crate_vertex: &'a IndexedCrate<'a>,
+    origin: Origin,
+    items: impl Iterator<Item = &'a Item> + 'a,
+) -> VertexIterator<'a, Vertex<'a>> {
     let mut discriminants_by_enum: HashMap<_, _> = HashMap::default();
-    Box::new(
-        items
-            // Methods belong on `Trait.method` and `Impl.method`. The path index
-            // can still contain `Trait::method` because we track paths for reachability.
-            // Exclude associated items here to cover both full scans and path lookups.
-            //
-            // Rustdoc uses `Function` for both free functions and methods,
-            // so only functions need an ownership check.
-            .filter(move |item| match item.inner {
-                ItemEnum::StructField(..)
-                | ItemEnum::AssocType { .. }
-                | ItemEnum::AssocConst { .. } => {
-                    // Fields and associated items are never top-level items.
-                    false
-                }
-                ItemEnum::Function(..) => !crate_vertex.associated_item_ids.contains(&item.id),
-                _ => crate::adapter::supported_item_kind(item),
-            })
-            .map(move |item| {
-                if matches!(item.inner, ItemEnum::Variant(_)) {
-                    let (owner, index) = crate_vertex
-                        .variant_owner_index
-                        .get(&item.id)
-                        .expect("variant was missing its owning enum");
-                    // Direct item traversal can interleave variants from different enums.
-                    // Share each enum's lazy discriminants across its variant vertices.
-                    let discriminants =
-                        discriminants_by_enum.entry(owner.id).or_insert_with(|| {
-                            Rc::new(LazyDiscriminants::new(owner, &crate_vertex.inner.index))
-                        });
-                    origin.make_variant_vertex(item, discriminants.clone(), *index)
-                } else {
-                    origin.make_item_vertex(item)
-                }
-            }),
-    )
+    Box::new(items.map(move |item| {
+        if matches!(item.inner, ItemEnum::Variant(_)) {
+            let (owner, index) = crate_vertex
+                .variant_owner_index
+                .get(&item.id)
+                .expect("variant was missing its owning enum");
+            // Direct item traversal can interleave variants from different enums.
+            // Share each enum's lazy discriminants across its variant vertices.
+            let discriminants = discriminants_by_enum.entry(owner.id).or_insert_with(|| {
+                Rc::new(LazyDiscriminants::new(owner, &crate_vertex.inner.index))
+            });
+            origin.make_variant_vertex(item, discriminants.clone(), *index)
+        } else {
+            origin.make_item_vertex(item)
+        }
+    }))
 }
 
 #[cfg(test)]
