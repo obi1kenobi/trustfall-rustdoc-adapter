@@ -10863,6 +10863,62 @@ fn item_lookup_by_path_optimization() {
     similar_asserts::assert_eq!(expected_results, results);
 }
 
+#[test]
+fn item_lookup_keeps_public_items_when_the_path_fold_can_be_empty() {
+    get_test_data!(data, importable_paths);
+    let adapter = RustdocAdapter::new(&data, None);
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on Struct {
+                name @filter(op: "one_of", value: ["$names"]) @output
+                importable_path @fold @transform(op: "count") @output(name: "paths") {
+                    path
+                }
+            }
+        }
+    }
+}
+"#;
+    let names = vec!["PubInPriv", "HiddenGlobOnly", "BothHiddenAndVisible"];
+
+    #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        name: String,
+        paths: u64,
+    }
+
+    let mut results: Vec<Output> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        btreemap! { "names" => names },
+    )
+    .expect("failed to query importable path counts")
+    .map(|row| row.try_into_struct().expect("shape mismatch"))
+    .collect();
+    results.sort_unstable();
+
+    similar_asserts::assert_eq!(
+        vec![
+            Output {
+                name: "BothHiddenAndVisible".into(),
+                paths: 2,
+            },
+            Output {
+                name: "HiddenGlobOnly".into(),
+                paths: 1,
+            },
+            Output {
+                name: "PubInPriv".into(),
+                paths: 0,
+            },
+        ],
+        results
+    );
+}
+
 /// A query for `Function` would use the free function index, which already
 /// excludes methods. Query `Importable` to exercise the path index alone.
 #[test]
@@ -11033,8 +11089,9 @@ fn function_lookup_skips_impossible_c_variadic_searches_per_crate() {
     let adapter = RustdocAdapter::new(&current, Some(&baseline));
     let traced = Arc::new(TracingAdapter::new(&adapter));
 
-    // Requiring `importable_path` makes the adapter scan public functions.
-    // Filtering by a specific `path` or `export_name` would bypass that scan.
+    // Requiring `importable_path` lets the adapter scan the free function index.
+    // Filtering by a specific `path` or `export_name` would bypass that scan
+    // even if the C-variadic shortcut were broken.
     let query = r#"
 {
     CrateDiff {

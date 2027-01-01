@@ -281,8 +281,11 @@ pub struct IndexedCrate<'a> {
     /// in crates that have none of them.
     pub(crate) has_c_variadic_functions: bool,
 
-    /// index: kind of public top-level item -> `IndexMap<Id, &'a Item>` of that kind
-    pub(crate) pub_item_kind_index: PubItemKindIndex<'a>,
+    /// index: kind of top-level item with an importable path -> `IndexMap<Id, &'a Item>`
+    ///
+    /// Include items whose only paths are `#[doc(hidden)]`, because
+    /// queries can require an `importable_path` without requiring that path to be public API.
+    pub(crate) importable_item_kind_index: ImportableItemKindIndex<'a>,
 
     /// index: enum id + variant name -> variant, index of variant inside enum.
     pub(crate) variant_name_index: HashMap<(Id, &'a str), (&'a Item, usize)>,
@@ -322,7 +325,7 @@ pub struct IndexedCrate<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PubItemKindIndex<'a> {
+pub(crate) struct ImportableItemKindIndex<'a> {
     pub(crate) free_functions: IndexMap<Id, &'a Item>,
     pub(crate) structs: IndexMap<Id, &'a Item>,
     pub(crate) enums: IndexMap<Id, &'a Item>,
@@ -335,7 +338,7 @@ pub(crate) struct PubItemKindIndex<'a> {
     pub(crate) proc_macros: IndexMap<Id, &'a Item>,
 }
 
-impl<'a> PubItemKindIndex<'a> {
+impl<'a> ImportableItemKindIndex<'a> {
     fn with_capacity_hint(hint: usize) -> Self {
         let capacity = if hint < 128 * 128 { 128 } else { hint / 128 };
         Self {
@@ -354,55 +357,25 @@ impl<'a> PubItemKindIndex<'a> {
         }
     }
 
-    fn from_crate(crate_: &'a Crate, associated_item_ids: &HashSet<Id>) -> Self {
-        // Parallelizing this pass over items is slower than a sequential fold.
-        // See https://github.com/obi1kenobi/trustfall-rustdoc-adapter/pull/902#issuecomment-3054606032
-        // for a comparison of the runtimes.
-        let iter = crate_.index.values();
-        let init = PubItemKindIndex::with_capacity_hint(crate_.index.len());
-
-        iter.fold(init, |mut acc, item| {
-            if item.visibility == rustdoc_types::Visibility::Public {
-                match &item.inner {
-                    rustdoc_types::ItemEnum::Module { .. } => {
-                        acc.modules.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Union { .. } => {
-                        acc.unions.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Struct { .. } => {
-                        acc.structs.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Enum { .. } => {
-                        acc.enums.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Function { .. }
-                        if !associated_item_ids.contains(&item.id) =>
-                    {
-                        // This is a free function.
-                        acc.free_functions.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Trait { .. } => {
-                        acc.traits.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Constant { .. } => {
-                        acc.free_consts.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Static { .. } => {
-                        acc.statics.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::Macro { .. } => {
-                        acc.decl_macros.insert(item.id, item);
-                    }
-                    rustdoc_types::ItemEnum::ProcMacro { .. } => {
-                        acc.proc_macros.insert(item.id, item);
-                    }
-                    _ => {}
-                }
-            }
-
-            acc
-        })
+    /// `item` must have an importable path and belong to the crate being indexed.
+    /// This method ignores item kinds without a dedicated index.
+    fn insert(&mut self, item: &'a Item) {
+        let by_id = match item.inner {
+            ItemEnum::Module(..) => &mut self.modules,
+            ItemEnum::Union(..) => &mut self.unions,
+            ItemEnum::Enum(..) => &mut self.enums,
+            ItemEnum::Struct(..) => &mut self.structs,
+            // Rustdoc uses `Function` for both free functions and methods.
+            // Methods have no importable paths, so this is a free function.
+            ItemEnum::Function(..) => &mut self.free_functions,
+            ItemEnum::Trait(..) => &mut self.traits,
+            ItemEnum::Constant { .. } => &mut self.free_consts,
+            ItemEnum::Static(..) => &mut self.statics,
+            ItemEnum::Macro(..) => &mut self.decl_macros,
+            ItemEnum::ProcMacro(..) => &mut self.proc_macros,
+            _ => return,
+        };
+        by_id.insert(item.id, item);
     }
 }
 
@@ -531,6 +504,8 @@ fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
     (left(), right())
 }
 
+/// Index imports by path and item kind, and record reachability and trait sealing in `flags`.
+///
 /// `tracker` must be built from `crate_` with `stability_policy` so that
 /// import paths and child items follow the same stability rules.
 ///
@@ -541,15 +516,20 @@ fn build_imports_and_flags<'a>(
     tracker: &VisibilityTracker<'a>,
     flags: &mut HashMap<Id, ItemFlag>,
     stability_policy: PublicApiStabilityPolicy,
-) -> HashMap<Path<'a>, Vec<&'a Item>> {
+) -> (
+    HashMap<Path<'a>, Vec<&'a Item>>,
+    ImportableItemKindIndex<'a>,
+) {
     let resolve = |(id, item): (&Id, &'a Item)| {
-        // This filter feeds both `imports_index` and reachability analysis.
+        // This filter feeds both import indexes and reachability analysis.
         // Leave the `paths_are_importable()` check to `import_entries()`.
         //
-        // Given `pub struct Foo;` and `#[doc(hidden)] pub use Foo as Bar;`,
-        // visiting `Foo` sets both reachability flags on the struct, but its impls
-        // inherit only public API reachability. Skipping the impls here would
-        // lose their non-public API reachability through `Bar`.
+        // `collect_paths()` finds paths to an impl through its owners
+        // even though the impl itself can't be imported.
+        // Given `pub struct Foo;`, `impl Foo {}`, and `#[doc(hidden)] pub use Foo as Bar;`,
+        // visiting `Foo` sets both reachability flags on the struct, but the impl
+        // inherits only public API reachability. Skipping the impl here would
+        // lose its non-public API reachability through `Bar`.
         if !supported_item_kind(item) {
             return None;
         }
@@ -584,7 +564,7 @@ fn build_imports_and_flags<'a>(
             .unzip();
 
         let (imports, ()) = join(
-            || group_by_key(imports.into_iter().flatten(), 0),
+            || index_imports(imports.into_iter().flatten(), crate_.index.len()),
             || {
                 // A required method can mention a type processed by another worker.
                 // Apply every update before checking trait sealing.
@@ -620,7 +600,7 @@ fn build_imports_and_flags<'a>(
                 );
                 import_entries(item, paths)
             });
-        let imports = group_by_key(imports, 0);
+        let imports = index_imports(imports, crate_.index.len());
         sealed_trait::compute_trait_flags(&crate_.index, flags, stability_policy);
         imports
     }
@@ -683,6 +663,42 @@ fn import_entries<'a>(
     paths.into_iter().map(move |p| (p.path, item))
 }
 
+/// Build the path and kind indexes from one crate's distinct `(path, item)` pairs.
+/// Each item must pass [`supported_item_kind`], and a downstream crate must
+/// be able to import the item at that path.
+///
+/// The path index keeps every entry, so repeating a pair would make a lookup
+/// by that path return the same item twice. See [`import_entries`] for how
+/// to exclude paths used only for reachability and deduplicate the rest.
+fn index_imports<'a>(
+    entries: impl Iterator<Item = (Path<'a>, &'a Item)>,
+    crate_item_count: usize,
+) -> (
+    HashMap<Path<'a>, Vec<&'a Item>>,
+    ImportableItemKindIndex<'a>,
+) {
+    let mut by_kind = ImportableItemKindIndex::with_capacity_hint(crate_item_count);
+
+    // A single glob reexport can give thousands of items another path.
+    // `import_entries()` effectively flattens items' paths producing them one a at a time,
+    // so paths for the same item tend to arrive consecutively.
+    // Checking `previous_id` can then save a hash lookup per extra path.
+    // This is profitable from a perf perspective, for example,
+    // for `core::arch::x86` and `core::arch::x86_64` which share thousands of items.
+    // TODO: Perhaps we should change the signature to allow accepting bulk paths per item?
+    //
+    // The kind index deduplicates items by ID regardless of path order.
+    let mut previous_id = None;
+    let entries = entries.inspect(|(_, item)| {
+        if previous_id != Some(item.id) {
+            by_kind.insert(item);
+            previous_id = Some(item.id);
+        }
+    });
+    let by_path = group_by_key(entries, 0);
+    (by_path, by_kind)
+}
+
 #[derive(Default)]
 struct OwnerIndexes<'a> {
     impl_owner_index: HashMap<Id, Id>,
@@ -743,16 +759,14 @@ impl<'a> IndexedCrate<'a> {
                 || VisibilityTracker::from_crate(crate_, stability_policy),
                 || initialize_flags(&crate_.index, &crate_.paths),
             );
-            let imports_index =
+            let (imports_index, importable_item_kind_index) =
                 build_imports_and_flags(crate_, &visibility_tracker, &mut flags, stability_policy);
-            (visibility_tracker, imports_index, flags)
-        };
-
-        let build_item_kinds = || {
-            let owners = build_owner_indexes(&crate_.index);
-            let pub_item_kind_index =
-                PubItemKindIndex::from_crate(crate_, &owners.associated_item_ids);
-            (owners, pub_item_kind_index)
+            (
+                visibility_tracker,
+                imports_index,
+                importable_item_kind_index,
+                flags,
+            )
         };
 
         let build_variants = || {
@@ -773,7 +787,7 @@ impl<'a> IndexedCrate<'a> {
         // Switching six such scans to sequential iteration had no measurable effect
         // on end-to-end `cargo-semver-checks` runtime on `aws-sdk-ec2`.
         // See https://github.com/obi1kenobi/trustfall-rustdoc-adapter/pull/1302
-        let build_items = || join(build_item_kinds, build_variants);
+        let build_items = || join(|| build_owner_indexes(&crate_.index), build_variants);
         let build_methods = || build_impl_method_index(&crate_.index, stability_policy);
         let build_traits_and_exports = || {
             join(
@@ -786,9 +800,8 @@ impl<'a> IndexedCrate<'a> {
             || join(build_public_api, build_items),
             || join(build_methods, build_traits_and_exports),
         );
-        let (visibility_tracker, imports_index, mut flags) = api;
-        let (item_kinds, variants) = items;
-        let (owners, pub_item_kind_index) = item_kinds;
+        let (visibility_tracker, imports_index, importable_item_kind_index, mut flags) = api;
+        let (owners, variants) = items;
         let OwnerIndexes {
             impl_owner_index,
             inherent_impl_index,
@@ -834,7 +847,7 @@ impl<'a> IndexedCrate<'a> {
             variant_name_index,
             variant_owner_index,
             target_features,
-            pub_item_kind_index,
+            importable_item_kind_index,
         }
     }
 
@@ -4364,6 +4377,25 @@ expected exactly one importable path for `Foo` items in this crate but got: {act
             assert_eq!(expected, actual);
         }
 
+        /// `PubInPriv` is declared `pub` in a private module and isn't reexported,
+        /// so it has no importable path. A query requiring `importable_path`
+        /// would discard it even if the adapter visited it in the struct index.
+        /// Check the index directly to catch that extra work.
+        #[test]
+        fn struct_index_excludes_public_items_without_paths() {
+            let rustdoc = load_pregenerated_rustdoc("importable_paths");
+            let indexed_crate = IndexedCrate::new(&rustdoc);
+            let structs = &indexed_crate.importable_item_kind_index.structs;
+            let pub_in_priv = super::find_item_id(&rustdoc, "PubInPriv");
+            assert_eq!(
+                rustdoc.index[pub_in_priv].visibility,
+                rustdoc_types::Visibility::Public
+            );
+            assert!(!structs.contains_key(pub_in_priv));
+            assert!(structs.contains_key(super::find_item_id(&rustdoc, "HiddenGlobOnly")));
+            assert!(structs.contains_key(super::find_item_id(&rustdoc, "BothHiddenAndVisible")));
+        }
+
         /// Keep `Foo::inside_impl_block` public so the visibility check alone
         /// can't exclude it from the free function index.
         ///
@@ -4375,7 +4407,7 @@ expected exactly one importable path for `Foo` items in this crate but got: {act
             let rustdoc = load_pregenerated_rustdoc("function_has_body");
             let indexed_crate = IndexedCrate::new(&rustdoc);
             let mut names = indexed_crate
-                .pub_item_kind_index
+                .importable_item_kind_index
                 .free_functions
                 .values()
                 .map(|item| item.name.as_deref().expect("missing function name"))
