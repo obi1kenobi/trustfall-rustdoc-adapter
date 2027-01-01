@@ -25,12 +25,14 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
 ) -> ContextOutcomeIterator<'a, V, VertexIterator<'a, Vertex<'a>>> {
     let destination = resolve_info.destination();
 
-    // Is the `importable_path` edge being resolved in a mandatory fashion in a subsequent step?
-    if let Some(neighbor_info) = destination
-        .first_mandatory_edge("importable_path")
-        .as_ref()
-        .map(|x| x.destination())
-    {
+    // Both the path and kind indexes omit items without importable paths,
+    // such as `f` in `mod private { pub fn f() {} }` with no reexports.
+    // Only use these indexes when the query requires the item to have
+    // at least one importable path.
+    let mandatory_path_edge = destination.first_mandatory_edge("importable_path");
+    if let Some(path_edge) = &mandatory_path_edge {
+        let neighbor_info = path_edge.destination();
+
         // Is the `path` value within that edge known, either statically or dynamically?
         // If so, we can use an index to look up a specific item directly.
         //
@@ -83,12 +85,10 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
     }
 
     // Is the `importable_path` edge being resolved in a subsequent step in a *mandatory* fashion?
-    // If so, we could only match on public items, so check which kinds of public items
-    // we're looking for and only return those from the index.
-    if destination
-        .first_mandatory_edge("importable_path")
-        .is_some()
-    {
+    // If so, we can only match on items with an importable path.
+    // Even without knowing the specific path, we can check which kinds of items
+    // we're looking for and only scan those parts of the index.
+    if mandatory_path_edge.is_some() {
         if let Some(item_type) = destination.coerced_to_type().map(|x| x.as_ref()) {
             match item_type {
                 "Function" => {
@@ -106,7 +106,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .free_functions
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -120,7 +120,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .structs
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -134,7 +134,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .enums
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -148,7 +148,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .unions
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -162,7 +162,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .traits
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -176,11 +176,11 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .structs
                                 .values()
-                                .chain(crate_vertex.pub_item_kind_index.enums.values())
-                                .chain(crate_vertex.pub_item_kind_index.unions.values())
+                                .chain(crate_vertex.importable_item_kind_index.enums.values())
+                                .chain(crate_vertex.importable_item_kind_index.unions.values())
                                 .map(move |item| origin.make_item_vertex(item)),
                         )
                     });
@@ -192,7 +192,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .free_consts
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -206,7 +206,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .statics
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -221,10 +221,10 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .free_consts
                                 .values()
-                                .chain(crate_vertex.pub_item_kind_index.statics.values())
+                                .chain(crate_vertex.importable_item_kind_index.statics.values())
                                 .map(move |item| origin.make_item_vertex(item)),
                         )
                     });
@@ -236,7 +236,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .decl_macros
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -253,7 +253,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .proc_macros
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -267,7 +267,7 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
-                                .pub_item_kind_index
+                                .importable_item_kind_index
                                 .modules
                                 .values()
                                 .map(move |item| origin.make_item_vertex(item)),
@@ -370,74 +370,74 @@ fn resolve_items_by_importable_path_field_value<'a>(
             match destination_type {
                 "Function" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .free_functions
                         .contains_key(&item.id)
                 })),
                 "Struct" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .structs
                         .contains_key(&item.id)
                 })),
                 "Enum" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .enums
                         .contains_key(&item.id)
                 })),
                 "Union" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .unions
                         .contains_key(&item.id)
                 })),
                 "Trait" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .traits
                         .contains_key(&item.id)
                 })),
                 "ImplOwner" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .structs
                         .contains_key(&item.id)
                         || crate_vertex
-                            .pub_item_kind_index
+                            .importable_item_kind_index
                             .enums
                             .contains_key(&item.id)
                         || crate_vertex
-                            .pub_item_kind_index
+                            .importable_item_kind_index
                             .unions
                             .contains_key(&item.id)
                 })),
                 "Constant" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .free_consts
                         .contains_key(&item.id)
                 })),
                 "Static" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .statics
                         .contains_key(&item.id)
                 })),
                 "GlobalValue" => Box::new(base_iter.filter(move |item| {
                     // const or static
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .free_consts
                         .contains_key(&item.id)
                         || crate_vertex
-                            .pub_item_kind_index
+                            .importable_item_kind_index
                             .statics
                             .contains_key(&item.id)
                 })),
                 "Macro" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .decl_macros
                         .contains_key(&item.id)
                 })),
@@ -446,13 +446,13 @@ fn resolve_items_by_importable_path_field_value<'a>(
                 | "AttributeProcMacro"
                 | "DeriveProcMacro" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .proc_macros
                         .contains_key(&item.id)
                 })),
                 "Module" => Box::new(base_iter.filter(move |item| {
                     crate_vertex
-                        .pub_item_kind_index
+                        .importable_item_kind_index
                         .modules
                         .contains_key(&item.id)
                 })),
