@@ -455,21 +455,8 @@ pub(super) fn resolve_function_abi_property<'a, V: AsVertex<Vertex<'a>> + 'a>(
             raw_abi_name(abi).into()
         }),
         "unwind" => resolve_property_with(contexts, |vertex| {
-            // Per rustc's own implementation that checks for unwind ability:
-            // https://github.com/rust-lang/rust/blob/3ef0c22cdb86ac42dc6b8f0f1ec36857daa6f2a1/compiler/rustc_middle/src/ty/layout.rs#L1354-L1383
             let abi = vertex.as_function_abi().expect("not a FunctionAbi");
-            match abi {
-                rustdoc_types::Abi::Rust => true.into(),
-                rustdoc_types::Abi::C { unwind }
-                | rustdoc_types::Abi::Cdecl { unwind }
-                | rustdoc_types::Abi::Stdcall { unwind }
-                | rustdoc_types::Abi::Fastcall { unwind }
-                | rustdoc_types::Abi::Aapcs { unwind }
-                | rustdoc_types::Abi::Win64 { unwind }
-                | rustdoc_types::Abi::SysV64 { unwind }
-                | rustdoc_types::Abi::System { unwind } => (*unwind).into(),
-                rustdoc_types::Abi::Other(other) => other_abi_unwind(other).into(),
-            }
+            abi_unwind(abi).into()
         }),
         _ => unreachable!("FunctionAbi property {property_name}"),
     }
@@ -497,6 +484,24 @@ fn raw_abi_name(abi: &rustdoc_types::Abi) -> &str {
         rustdoc_types::Abi::System { unwind: false } => "system",
         rustdoc_types::Abi::System { unwind: true } => "system-unwind",
         rustdoc_types::Abi::Other(o) => unquote_other_abi(o),
+    }
+}
+
+/// Whether the ABI permits unwinding across a call, or `None` if unknown.
+pub(crate) fn abi_unwind(abi: &rustdoc_types::Abi) -> Option<bool> {
+    // See how `rustc` determines whether an ABI permits unwinding.
+    // https://github.com/rust-lang/rust/blob/3ef0c22cdb86ac42dc6b8f0f1ec36857daa6f2a1/compiler/rustc_middle/src/ty/layout.rs#L1354-L1383
+    match abi {
+        rustdoc_types::Abi::Rust => Some(true),
+        rustdoc_types::Abi::C { unwind }
+        | rustdoc_types::Abi::Cdecl { unwind }
+        | rustdoc_types::Abi::Stdcall { unwind }
+        | rustdoc_types::Abi::Fastcall { unwind }
+        | rustdoc_types::Abi::Aapcs { unwind }
+        | rustdoc_types::Abi::Win64 { unwind }
+        | rustdoc_types::Abi::SysV64 { unwind }
+        | rustdoc_types::Abi::System { unwind } => Some(*unwind),
+        rustdoc_types::Abi::Other(other) => other_abi_unwind(other),
     }
 }
 
