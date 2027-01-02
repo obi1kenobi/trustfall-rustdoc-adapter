@@ -170,9 +170,47 @@ pub(crate) fn resolve_crate_items<'a, V: AsVertex<Vertex<'a>> + 'a>(
                     });
                 }
                 "ImplOwner" => {
+                    // Like `resolve_owner_impl`, we can rule out inherent methods
+                    // using crate-wide flags. To skip the owners too, the query must
+                    // require a matching method. A fold can keep owners with zero matches.
+                    let mut requires_non_unwinding_abi = false;
+                    let mut requires_target_feature = false;
+                    if let Some(impl_edge) = destination.first_mandatory_edge("inherent_impl")
+                        && let Some(method_edge) =
+                            impl_edge.destination().first_mandatory_edge("method")
+                    {
+                        let method = method_edge.destination();
+                        requires_target_feature =
+                            method.first_mandatory_edge("requires_feature").is_some();
+
+                        // `unwind != true` also matches `null` when unwind support is unknown.
+                        // Such methods don't set the flag for non-unwinding ABIs.
+                        requires_non_unwinding_abi =
+                            method.first_mandatory_edge("abi").is_some_and(|abi| {
+                                matches!(
+                                    abi.destination().statically_required_property("unwind"),
+                                    Some(CandidateValue::Single(FieldValue::Boolean(false)))
+                                )
+                            });
+                    }
+
                     return resolve_neighbors_with(contexts, move |vertex| {
                         let crate_vertex =
                             vertex.as_indexed_crate().expect("vertex was not a Crate");
+                        if requires_non_unwinding_abi
+                            && !crate_vertex.has_inherent_methods_with_non_unwinding_abi
+                        {
+                            return Box::new(std::iter::empty());
+                        }
+
+                        // Without `#[target_feature]`, `Method.requires_feature` has no
+                        // explicit features to start from, so it has no implied features either.
+                        if requires_target_feature
+                            && !crate_vertex.has_inherent_methods_with_target_features
+                        {
+                            return Box::new(std::iter::empty());
+                        }
+
                         let origin = vertex.origin;
                         Box::new(
                             crate_vertex
