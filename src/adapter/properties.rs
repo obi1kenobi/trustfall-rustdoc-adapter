@@ -220,7 +220,7 @@ pub(super) fn resolve_path_property<'a, V: AsVertex<Vertex<'a>> + 'a>(
 ) -> ContextOutcomeIterator<'a, V, FieldValue> {
     match property_name {
         "path" => resolve_property_with(contexts, |vertex| {
-            vertex.as_path().expect("not a path").into()
+            vertex.as_path().expect("not a path").iter().collect()
         }),
         _ => unreachable!("Path property {property_name}"),
     }
@@ -237,9 +237,7 @@ pub(super) fn resolve_importable_path_property<'a, V: AsVertex<Vertex<'a>> + 'a>
                 .expect("not an importable path")
                 .path
                 .components
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
+                .as_slice()
                 .into()
         }),
         "visibility_limit" => resolve_property_with(contexts, |_| "public".into()),
