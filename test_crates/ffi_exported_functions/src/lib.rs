@@ -16,4 +16,8 @@ impl Example {
 
     #[unsafe(no_mangle)]
     pub extern "C" fn method(&self) {}
+
+    // Keep this method last. Indexing it must not clear the flag
+    // for non-unwinding ABIs set by the `extern "C"` methods above.
+    pub fn rust_abi() {}
 }

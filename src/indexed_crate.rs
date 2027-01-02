@@ -10,7 +10,7 @@ use rustdoc_types::{Crate, Id, Impl, Item, ItemEnum, Stability, StabilityLevel};
 )]
 use crate::hashtables::HashMapExt as _;
 use crate::{
-    adapter::supported_item_kind,
+    adapter::{abi_unwind, supported_item_kind},
     hashtables::{HashMap, HashSet, IndexMap},
     item_flags::{ItemFlag, initialize_flags, visit_reachability},
     sealed_trait,
@@ -256,6 +256,14 @@ pub struct IndexedCrate<'a> {
 
     /// index: impl owner ID -> inherent impls, including impls without methods
     pub(crate) inherent_impl_index: HashMap<Id, Vec<&'a Item>>,
+
+    /// Whether any impl in [`Self::inherent_impl_index`] defines a function
+    /// whose ABI has `unwind = false`. This includes functions without a receiver.
+    pub(crate) has_inherent_methods_with_non_unwinding_abi: bool,
+
+    /// Whether any impl in [`Self::inherent_impl_index`] defines a function
+    /// with a `#[target_feature]` attribute. This includes functions without a receiver.
+    pub(crate) has_inherent_methods_with_target_features: bool,
 
     /// index: impl ID -> ID of one owner that lists the impl
     ///
@@ -704,6 +712,8 @@ struct OwnerIndexes<'a> {
     impl_owner_index: HashMap<Id, Id>,
     inherent_impl_index: HashMap<Id, Vec<&'a Item>>,
     associated_item_ids: HashSet<Id>,
+    has_inherent_methods_with_non_unwinding_abi: bool,
+    has_inherent_methods_with_target_features: bool,
 }
 
 fn build_owner_indexes(index: &HashMap<Id, Item>) -> OwnerIndexes<'_> {
@@ -737,6 +747,19 @@ fn build_owner_indexes(index: &HashMap<Id, Item>) -> OwnerIndexes<'_> {
                     .entry(owner.id)
                     .or_insert_with(|| Vec::with_capacity(1))
                     .push(item);
+
+                // If rustdoc omits a listed item's definition, `Impl.method`
+                // skips it, so it cannot supply a match.
+                for member in impl_.items.iter().filter_map(|id| index.get(id)) {
+                    if let ItemEnum::Function(function) = &member.inner {
+                        indexes.has_inherent_methods_with_non_unwinding_abi |=
+                            abi_unwind(&function.header.abi) == Some(false);
+                        indexes.has_inherent_methods_with_target_features |=
+                            member.attrs.iter().any(|attr| {
+                                matches!(attr, rustdoc_types::Attribute::TargetFeature { .. })
+                            });
+                    }
+                }
             }
         }
     }
@@ -805,6 +828,8 @@ impl<'a> IndexedCrate<'a> {
         let OwnerIndexes {
             impl_owner_index,
             inherent_impl_index,
+            has_inherent_methods_with_non_unwinding_abi,
+            has_inherent_methods_with_target_features,
             associated_item_ids,
         } = owners;
         let (variant_name_index, variant_owner_index) = variants;
@@ -840,6 +865,8 @@ impl<'a> IndexedCrate<'a> {
             imports_index,
             impl_method_index,
             inherent_impl_index,
+            has_inherent_methods_with_non_unwinding_abi,
+            has_inherent_methods_with_target_features,
             impl_owner_index,
             associated_item_ids,
             export_name_index,
