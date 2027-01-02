@@ -11852,6 +11852,249 @@ fn impl_lookup_by_method_export_name_candidates() {
 }
 
 #[test]
+fn impl_lookup_skips_impossible_non_unwinding_method_searches_per_crate() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, trait_method_requirements);
+    get_test_data!(current, ffi_exported_functions);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$baseline_owner"])
+                    inherent_impl @fold @transform(op: "count") @output(name: "baseline_non_unwinding") {
+                        method {
+                            abi {
+                                unwind @filter(op: "=", value: ["$false"])
+                            }
+                        }
+                    }
+                    inherent_impl @fold @transform(op: "count") @output(name: "baseline_unwinding") {
+                        method {
+                            abi {
+                                unwind @filter(op: "=", value: ["$true"])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        current {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$current_owner"])
+                    inherent_impl @fold @transform(op: "count") @output(name: "current_non_unwinding") {
+                        method {
+                            abi {
+                                unwind @filter(op: "=", value: ["$false"])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "baseline_owner" => FieldValue::from("Foo"),
+        "current_owner" => FieldValue::from("Example"),
+        "true" => FieldValue::Boolean(true),
+        "false" => FieldValue::Boolean(false),
+    };
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        baseline_non_unwinding: u64,
+        baseline_unwinding: u64,
+        current_non_unwinding: u64,
+    }
+
+    let results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to look up methods by ABI unwind support")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    assert_eq!(
+        results,
+        [Output {
+            baseline_non_unwinding: 0,
+            baseline_unwinding: 2,
+            current_non_unwinding: 2,
+        }]
+    );
+
+    // Both inherent methods on `Foo` permit unwinding, including the one
+    // with the `"C-unwind"` ABI. Trustfall would still report the same counts
+    // if the adapter returned `impl Foo` for both searches.
+    //
+    // Only `baseline_unwinding` should visit `impl Foo`. Both non-unwinding
+    // methods on `Example` share one impl.
+    let impls: u32 = traced
+        .finish()
+        .calls
+        .iter()
+        .filter_map(|(call, summary)| match call {
+            FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "ImplOwner" => {
+                Some(summary.count())
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(impls, 2);
+}
+
+#[test]
+fn impl_lookup_skips_impossible_target_feature_searches_per_crate() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, trait_method_requirements);
+    get_test_data!(current, target_feature);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$baseline_owner"])
+                    inherent_impl @fold @transform(op: "count") @output(name: "baseline_with_features") {
+                        method {
+                            requires_feature @fold
+                                             @transform(op: "count")
+                                             @filter(op: ">", value: ["$zero"]) {
+                                explicit @filter(op: "=", value: ["$true"])
+                            }
+                        }
+                    }
+                    inherent_impl @fold @transform(op: "count") @output(name: "baseline_without_features") {
+                        method {
+                            requires_feature @fold
+                                             @transform(op: "count")
+                                             @filter(op: "=", value: ["$zero"]) {
+                                explicit @filter(op: "=", value: ["$true"])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        current {
+            item {
+                ... on ImplOwner {
+                    name @filter(op: "=", value: ["$current_owner"])
+                    inherent_impl @fold @transform(op: "count") @output(name: "current_with_feature") {
+                        method {
+                            requires_feature {
+                                name @filter(op: "=", value: ["$feature"])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "baseline_owner" => FieldValue::from("Foo"),
+        "current_owner" => FieldValue::from("Example"),
+        "true" => FieldValue::Boolean(true),
+        "zero" => FieldValue::Int64(0),
+        "feature" => FieldValue::from("sse2"),
+    };
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        baseline_with_features: u64,
+        baseline_without_features: u64,
+        current_with_feature: u64,
+    }
+
+    let results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to look up methods by target feature")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    assert_eq!(
+        results,
+        [Output {
+            baseline_with_features: 0,
+            baseline_without_features: 2,
+            current_with_feature: 2,
+        }]
+    );
+
+    // Trustfall would still report zero for `baseline_with_features`
+    // if the adapter returned `impl Foo`. Only `baseline_without_features` needs it.
+    // Both matching inherent methods on `Example` share one impl.
+    let impls: u32 = traced
+        .finish()
+        .calls
+        .iter()
+        .filter_map(|(call, summary)| match call {
+            FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "ImplOwner" => {
+                Some(summary.count())
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(impls, 2);
+}
+
+#[test]
+fn impl_lookup_includes_trait_methods_with_a_non_unwinding_abi_and_target_features() {
+    get_test_data!(data, trait_method_requirements);
+    let adapter = RustdocAdapter::new(&data, None);
+
+    // A `method.name` filter for `fast` would use the method-name index
+    // and bypass the ABI and target feature shortcuts.
+    // The test would then pass even if either shortcut skipped trait impls.
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on ImplOwner {
+                impl {
+                    method {
+                        name @output
+                        abi {
+                            unwind @filter(op: "=", value: ["$false"])
+                        }
+                        requires_feature {
+                            name @filter(op: "=", value: ["$feature"])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "false" => FieldValue::Boolean(false),
+        "feature" => FieldValue::from("sse2"),
+    };
+    let rows: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to query methods by ABI and target feature")
+    .collect();
+
+    assert_eq!(rows, [btreemap! { "name".into() => "fast".into() }]);
+}
+
+#[test]
 fn impl_lookup_filters_by_static_and_tagged_trait_paths() {
     use super::tracer::ptrace::{FunctionCall, TracingAdapter};
 

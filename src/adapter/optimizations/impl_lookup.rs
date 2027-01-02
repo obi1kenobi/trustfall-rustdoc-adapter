@@ -33,6 +33,8 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
     let destination = resolve_info.destination();
     let mut requires_c_variadic_method = false;
     let mut requires_exported_method = false;
+    let mut requires_target_feature = false;
+    let mut requires_non_unwinding_abi = false;
 
     // Check if the `method` edge is used in a mandatory fashion at the destination.
     if let Some(method_edge) = destination.first_mandatory_edge("method") {
@@ -77,6 +79,19 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
             Some(CandidateValue::Range(range)) => !range.null_included(),
             _ => false,
         };
+
+        if inherent_impls_only {
+            requires_target_feature = method.first_mandatory_edge("requires_feature").is_some();
+
+            // `unwind != true` also matches `null` when unwind support is unknown.
+            // Such methods don't set the flag for non-unwinding ABIs.
+            requires_non_unwinding_abi = method.first_mandatory_edge("abi").is_some_and(|abi| {
+                matches!(
+                    abi.destination().statically_required_property("unwind"),
+                    Some(CandidateValue::Single(FieldValue::Boolean(false)))
+                )
+            });
+        }
     }
 
     // Look ahead along `implemented_trait -> trait -> canonical_path`
@@ -120,6 +135,18 @@ pub(crate) fn resolve_owner_impl<'a, V: AsVertex<Vertex<'a>> + 'a>(
         if (requires_c_variadic_method && !indexed_crate.has_c_variadic_functions)
             || (requires_exported_method && indexed_crate.export_name_index.is_empty())
         {
+            return Box::new(std::iter::empty());
+        }
+
+        if requires_non_unwinding_abi && !indexed_crate.has_inherent_methods_with_non_unwinding_abi
+        {
+            return Box::new(std::iter::empty());
+        }
+
+        // `Method.requires_feature` returns only features enabled by
+        // `#[target_feature]` and those they imply. Without that attribute,
+        // even queries for implied features cannot match.
+        if requires_target_feature && !indexed_crate.has_inherent_methods_with_target_features {
             return Box::new(std::iter::empty());
         }
 
