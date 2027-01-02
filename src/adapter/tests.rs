@@ -11171,6 +11171,260 @@ fn function_lookup_skips_impossible_c_variadic_searches_per_crate() {
 }
 
 #[test]
+fn item_lookup_skips_impossible_non_unwinding_method_searches_per_crate() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, target_feature);
+    get_test_data!(current, ffi_exported_functions);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item @fold @transform(op: "count") @output(name: "baseline_non_unwinding") {
+                ... on ImplOwner {
+                    inherent_impl {
+                        method {
+                            abi {
+                                unwind @filter(op: "=", value: ["$false"])
+                            }
+                        }
+                    }
+                    importable_path {
+                        path
+                    }
+                }
+            }
+            item @fold @transform(op: "count") @output(name: "baseline_unwinding") {
+                ... on ImplOwner {
+                    inherent_impl {
+                        method {
+                            abi {
+                                unwind @filter(op: "=", value: ["$true"])
+                            }
+                        }
+                    }
+                    importable_path {
+                        path
+                    }
+                }
+            }
+        }
+        current {
+            item @fold @transform(op: "count") @output(name: "current_non_unwinding") {
+                ... on ImplOwner {
+                    inherent_impl {
+                        method {
+                            abi {
+                                unwind @filter(op: "=", value: ["$false"])
+                            }
+                        }
+                    }
+                    importable_path {
+                        path
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! { "false" => false, "true" => true };
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        baseline_non_unwinding: u64,
+        baseline_unwinding: u64,
+        current_non_unwinding: u64,
+    }
+
+    let results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to query owners by inherent method ABI")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    assert_eq!(
+        results,
+        [Output {
+            baseline_non_unwinding: 0,
+            baseline_unwinding: 3,
+            current_non_unwinding: 2,
+        }]
+    );
+
+    // Trustfall would still count zero if `Crate.item` returned every owner
+    // and `inherent_impl` returned no impls. Each `Crate.item` edge that yields
+    // an owner adds one `ResolveNeighborsInner` entry to the trace.
+    // Only the two searches with matches should have one.
+    let searches = traced
+        .finish()
+        .calls
+        .keys()
+        .filter(|call| {
+            matches!(call, FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "Crate")
+        })
+        .count();
+    assert_eq!(searches, 2);
+}
+
+#[test]
+fn item_lookup_skips_impossible_target_feature_searches_per_crate() {
+    use super::tracer::ptrace::{FunctionCall, TracingAdapter};
+
+    get_test_data!(baseline, ffi_exported_functions);
+    get_test_data!(current, target_feature);
+    let adapter = RustdocAdapter::new(&current, Some(&baseline));
+    let traced = Arc::new(TracingAdapter::new(&adapter));
+
+    let query = r#"
+{
+    CrateDiff {
+        baseline {
+            item @fold @transform(op: "count") @output(name: "baseline_with_features") {
+                ... on ImplOwner {
+                    inherent_impl {
+                        method {
+                            requires_feature @fold
+                                             @transform(op: "count")
+                                             @filter(op: ">", value: ["$zero"]) {
+                                explicit @filter(op: "=", value: ["$true"])
+                            }
+                        }
+                    }
+                    importable_path {
+                        path
+                    }
+                }
+            }
+            item @fold @transform(op: "count") @output(name: "baseline_without_features") {
+                ... on ImplOwner {
+                    inherent_impl {
+                        method {
+                            requires_feature @fold
+                                             @transform(op: "count")
+                                             @filter(op: "=", value: ["$zero"]) {
+                                explicit @filter(op: "=", value: ["$true"])
+                            }
+                        }
+                    }
+                    importable_path {
+                        path
+                    }
+                }
+            }
+        }
+        current {
+            item @fold @transform(op: "count") @output(name: "current_with_feature") {
+                ... on ImplOwner {
+                    inherent_impl {
+                        method {
+                            requires_feature {
+                                name @filter(op: "=", value: ["$feature"])
+                            }
+                        }
+                    }
+                    importable_path {
+                        path
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "zero" => FieldValue::Int64(0),
+        "true" => FieldValue::Boolean(true),
+        "feature" => FieldValue::from("sse2"),
+    };
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct Output {
+        baseline_with_features: u64,
+        baseline_without_features: u64,
+        current_with_feature: u64,
+    }
+
+    let results: Vec<Output> =
+        trustfall::execute_query(RustdocAdapter::schema(), traced.clone(), query, variables)
+            .expect("failed to query owners by inherent method target feature")
+            .map(|row| row.try_into_struct().expect("shape mismatch"))
+            .collect();
+    assert_eq!(
+        results,
+        [Output {
+            baseline_with_features: 0,
+            baseline_without_features: 4,
+            current_with_feature: 2,
+        }]
+    );
+
+    // Trustfall would still count zero if `Crate.item` returned every owner
+    // and `inherent_impl` returned no impls. Each `Crate.item` edge that yields
+    // an owner adds one `ResolveNeighborsInner` entry to the trace.
+    // Only the two searches with matches should have one.
+    let searches = traced
+        .finish()
+        .calls
+        .keys()
+        .filter(|call| {
+            matches!(call, FunctionCall::ResolveNeighborsInner(_, ty, _) if ty.as_ref() == "Crate")
+        })
+        .count();
+    assert_eq!(searches, 2);
+}
+
+#[test]
+fn item_lookup_includes_owners_matching_only_through_trait_methods() {
+    get_test_data!(data, trait_method_requirements);
+    let adapter = RustdocAdapter::new(&data, None);
+
+    // Requiring an importable path without filtering its value exercises
+    // the `ImplOwner` scan. Omitting this edge or looking up a specific path
+    // would bypass the shortcut even if it incorrectly skipped trait methods.
+    let query = r#"
+{
+    Crate {
+        item {
+            ... on ImplOwner {
+                impl {
+                    method {
+                        name @output
+                        abi {
+                            unwind @filter(op: "=", value: ["$false"])
+                        }
+                        requires_feature {
+                            name @filter(op: "=", value: ["$feature"])
+                        }
+                    }
+                }
+                importable_path {
+                    path
+                }
+            }
+        }
+    }
+}
+"#;
+    let variables = btreemap! {
+        "false" => FieldValue::Boolean(false),
+        "feature" => FieldValue::from("sse2"),
+    };
+    let rows: Vec<_> = trustfall::execute_query(
+        RustdocAdapter::schema(),
+        Arc::new(&adapter),
+        query,
+        variables,
+    )
+    .expect("failed to query owners by trait method ABI and target feature")
+    .collect();
+
+    assert_eq!(rows, [btreemap! { "name".into() => "fast".into() }]);
+}
+
+#[test]
 fn inherent_impl_respects_crate_origin() {
     // `inherent_impl` must include `impl Private` even though `Private`
     // is private and the impl defines only a constant.
