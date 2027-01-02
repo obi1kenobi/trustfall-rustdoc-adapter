@@ -49,6 +49,10 @@ impl Example {
 
     #[target_feature(enable = "sse2")]
     pub unsafe fn unsafe_struct_method() {}
+
+    // Keep this method last. Indexing it must not clear the target feature flag
+    // set by the preceding methods.
+    pub fn without_features() {}
 }
 
 pub trait Trait {

@@ -11,6 +11,7 @@ use trustfall::{
 
 use crate::PackageIndex;
 
+pub(crate) use self::properties::abi_unwind;
 use self::{
     origin::Origin,
     vertex::{Vertex, VertexKind},
